@@ -1,4 +1,4 @@
-# 轻量检查：内嵌工具与 anytls-padding.sh 一致、脚本语法与 shellcheck（含 ss2022-exit.sh）、
+# 轻量检查：内嵌工具与 anytls-padding.sh 一致、脚本语法与 shellcheck（含 ss2022-exit.sh、vmess-ws-live.sh）、
 # 补丁能应用到锁定的上游 commit 并通过编译和测试
 name: Check
 
@@ -98,7 +98,8 @@ jobs:
           bash -n anytls-exit.sh
           bash -n anytls-padding.sh
           bash -n ss2022-exit.sh
-          shellcheck -S warning anytls-exit.sh anytls-padding.sh ss2022-exit.sh
+          bash -n vmess-ws-live.sh
+          shellcheck -S warning anytls-exit.sh anytls-padding.sh ss2022-exit.sh vmess-ws-live.sh
 
       - name: Generated schemes pass validation
         run: |

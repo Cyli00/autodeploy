@@ -16,6 +16,7 @@ Autodeploy ss-anytls tunnel between server B (relay) &amp; C (exit).
 | `autodeploy-reality.sh` | B 和 C | sing-box | 变体：B → C 之间改用 VLESS + Reality + Vision |
 | `autodeploy-alpine.sh` | 仅 C | anytls-go | Alpine Linux（OpenRC）ARM64 出口，不含 padding 轮换 |
 | `ss2022-exit.sh` | 仅 C | shadowsocks-rust | C 端改用 SS-2022 出口，**不依赖 sing-box**，自动安装 shadowsocks-rust 最新正式版（systemd，amd64 / arm64） |
+| `vmess-ws-live.sh` | 仅 B | sing-box | B 端给用户的另一种入站：VMess + WebSocket，外观是 WebSocket-FLV 直播拉流，不带域名、不套 TLS，**抗云厂商备案拦截**，客户端无需改内核 |
 
 B 端始终使用 `autodeploy.sh`；C 端可以在 `autodeploy.sh` 的 `[2] C (Exit)` 和 `anytls-exit.sh` 之间任选其一，两者都与 B 端兼容。
 
@@ -40,11 +41,13 @@ bash autodeploy.sh
 3. **在服务器 B** 运行脚本，选择 `[1] (Relay)`
 4. 粘贴 C 的信息，设置本地端口和节点名称（C 使用 `anytls-exit.sh` 时，SNI 留空即可）
 5. 获得 SS URI 链接，分享给用户直接导入客户端
+6. （可选）B 在国内云厂商、担心备案拦截时，**在服务器 B** 再运行 `vmess-ws-live.sh`，选第 3 步建好的出站，给用户一个 VMess + WS 入站（见[下文](#中转端抗备案拦截入站vmess-ws-livesh)）
 
 ### 输出说明
 
 - **C 端（Exit）**：输出 AnyTLS URI（`anytls://`），可直接导入支持 sing-box URI 的客户端
 - **B 端（Relay）**：输出 Shadowsocks URI（`ss://`），用户可直接导入客户端使用
+- **B 端（`vmess-ws-live.sh`）**：输出 VMess URI（`vmess://`，v2rayN 格式）和可直接粘进 mihomo `proxies` 的配置
 
 ### 功能特性
 
@@ -113,6 +116,110 @@ bash ss2022-exit.sh uninstall
 | `/etc/ss2022-exit/config.env` | 端口、加密方式、密钥（root，权限 600） |
 | `/etc/ss2022-exit/config.json` | ssserver 配置（root:ss-rust，权限 640） |
 | `ss2022-exit.service` | systemd 服务 |
+
+## 中转端抗备案拦截入站（vmess-ws-live.sh）
+
+国内云厂商的未备案拦截看的是 HTTP 的 Host 和 TLS 的 SNI：里面出现没在本厂商备案的域名，就会阻断或跳转到备案提示页。`vmess-ws-live.sh` 在 B 的 sing-box 上加一个 VMess + WebSocket 入站，握手看起来像播放器拉 WebSocket-FLV 直播流，用户流量转发到 B 已有的去往 C 的出站。客户端用 mihomo、sing-box、Shadowrocket 等都行，不用改内核。
+
+```
+用户 ──VMess+WS──▶ B (中转, sing-box) ──AnyTLS──▶ C (出口) ──▶ 互联网
+```
+
+### 快速开始
+
+先按上面的[建议流程](#建议流程)在 B 上建好去往 C 的线路（`autodeploy.sh` 选 `[1] (Relay)`），再在 **B** 上运行：
+
+```bash
+curl -O https://raw.githubusercontent.com/Cyli00/ss2anytls-autodeploy/refs/heads/main/vmess-ws-live.sh
+bash vmess-ws-live.sh
+```
+
+安装时依次询问（直接回车用默认值）：
+
+1. **入站 Tag**：默认 `vmess-live`。输入已有的、由本脚本建的 tag 表示重装，沿用原来的 UUID、路径和端口，用户不用重新导入
+2. **转发到哪个出站**：列出 B 上已有的出站（例如 `autodeploy.sh` 建的 `ss-relay-out`）；也可以选 `n` 现场输入 C 的地址、端口、AnyTLS 密码新建出站，或选 `d` 从 B 直接出网（仅用于测试）
+3. **监听端口**：默认 `8080`，不要用 22 等已被占用的端口
+4. **节点名称**：显示在用户客户端里的名字
+5. **公网 IP**：自动检测，NAT 或多 IP 的机器可以手动改成用户实际连接的地址
+
+装好后会输出连接信息、`vmess://` 链接和 mihomo 配置；之后随时可以用 `bash vmess-ws-live.sh info` 再输出一次。
+
+### 客户端导入
+
+- **mihomo（Clash Verge Rev、FlClash、Clash Meta for Android 等）**：把输出的配置粘到配置文件的 `proxies:` 下，再加进代理组。
+- **其他客户端（Shadowrocket、v2rayN、NekoBox 等）**：导入输出的 `vmess://` 链接（v2rayN 格式）。路径里的 `?ed=2048` 是 early data 设置，mihomo 导入链接时会自动转成 `max-early-data`；不认识它的客户端照样能连，只是新建连接多一个往返。
+
+输出的 mihomo 配置示例：
+
+```yaml
+proxies:
+  - name: "B-live"
+    type: vmess
+    server: "1.2.3.4"
+    port: 8080
+    uuid: 7c9b1cc1-c9a2-4b14-a062-83408116f689
+    alterId: 0
+    cipher: auto
+    udp: true
+    xudp: true
+    network: ws
+    ws-opts:
+      path: "/live/3b842ec4.flv"
+      headers:
+        Host: "1.2.3.4:8080"
+      max-early-data: 2048
+      early-data-header-name: Sec-WebSocket-Protocol
+```
+
+### 工作原理
+
+- **不带域名**：不套 TLS，WebSocket 的 Host 头填 B 的 `IP:端口`，流量里没有可供备案系统检查的域名。
+- **里层加密**：VMess 加密用户流量，用户访问的网站的 Host / SNI 不会在 B 的入口暴露（不要换成不加密的 VLESS）。
+- **直播流外观**：路径随机生成为 `/live/xxxxxxxx.flv`，握手是普通的 `GET /live/xxxxxxxx.flv` + WebSocket 升级。
+- **WebSocket early data**：首包放进握手请求头一起发，新建连接的首字节时间和 SS-2022 相同。
+- **路由**：规则放在最前面，只匹配本入站，不影响 B 上其他线路。
+- **安全**：会移除 sing-box 安装包自带的示例入站（它的密码公开，而且正好占着默认端口 8080）。写入前用 `sing-box check` 检查整个 `/etc/sing-box` 目录（官方服务以 `-C` 目录方式加载），重启失败自动恢复原配置。
+- **UDP**：经 VMess 的 XUDP 走 TCP。B → C 本来就是 AnyTLS（TCP），变化只在用户 → B 这一段。
+
+### 无人值守安装
+
+所有变量都可选，未指定的会询问：
+
+```bash
+TAG=vmess-live OUTBOUND=ss-relay-out PORT=8080 NODE_NAME=B-live PUBLIC_HOST=1.2.3.4 bash vmess-ws-live.sh
+```
+
+| 变量 | 说明 |
+| --- | --- |
+| `TAG` | 入站 tag；已存在且由本脚本创建时直接重装 |
+| `OUTBOUND` | 转发到的出站 tag；`direct` 表示从 B 直接出网（仅用于测试） |
+| `PORT` | 监听端口 |
+| `NODE_NAME` | 客户端里显示的节点名 |
+| `PUBLIC_HOST` | 链接里的地址，应为 B 的公网 IP |
+| `UUID` / `WS_PATH` | 指定 UUID / WebSocket 路径（路径只能含字母、数字和 `. _ ~ / -`） |
+
+### 管理命令
+
+以下命令都需要 root 权限：
+
+```bash
+bash vmess-ws-live.sh info [TAG]   # 连接信息 / vmess:// 链接 / mihomo 配置（只有一个入站时可省略 TAG）
+bash vmess-ws-live.sh list         # 列出本脚本创建的入站
+bash vmess-ws-live.sh remove TAG   # 删除入站和路由；本脚本新建且不再使用的出站一并删除
+bash vmess-ws-live.sh help
+```
+
+| 路径 | 说明 |
+| --- | --- |
+| `/etc/sing-box/config.json` | 入站、路由（和新建的出站）写在这里；修改前备份为 `config.json.bak` |
+| `/etc/vmess-ws-live/<tag>.env` | 链接里用的公网地址、节点名、出站（权限 600） |
+
+### 注意事项
+
+- 不要给这个入站加 TLS 或域名：SNI / Host 里一出现未备案的域名就会被拦截。80 / 443 是云厂商检查最严的端口，建议用 8080 等端口。
+- 云厂商的安全组也要放行对应的 TCP 端口；本机的 ufw / firewalld 由脚本自动放行。
+- 每次添加或删除都会重启 sing-box，B 上现有连接会短暂中断。
+- 性能：VMess 比 SS-2022 多花约两成 CPU，但吞吐仍远高于中转机带宽，瓶颈在出境的 B → C 段。
 
 ## 出口端 padding scheme 定时轮换（anytls-exit.sh）
 
