@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # anytls-padding - AnyTLS padding scheme 生成 / 校验 / 轮换工具
-# 由 anytls-exit.sh 安装到 /usr/local/bin/anytls-padding，由 systemd timer 定时调用
+# 由 anytls-exit.sh 安装到 /usr/local/bin/anytls-padding，由 systemd timer 按间隔调用
 #
 # 用法:
 #   anytls-padding gen                 输出一份随机 scheme 到 stdout
@@ -242,7 +242,7 @@ binary_supports_reload() {
 }
 
 # 等服务进程至少运行 SETTLE_SECONDS 秒再发 SIGHUP。
-# 开机补跑 (Persistent=true) 时 timer 可能与 anytls-server 几乎同时启动，
+# 重装后 timer 可能紧跟着 anytls-server 的重启立即补一次轮换，
 # Type=simple 的服务一 exec 就算 active，此时 Go 进程可能还没注册信号处理器
 wait_server_settled() {
     local pid age try

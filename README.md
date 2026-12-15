@@ -12,7 +12,7 @@ Autodeploy ss-anytls tunnel between server B (relay) &amp; C (exit).
 | 脚本 | 部署位置 | 内核 | 说明 |
 | --- | --- | --- | --- |
 | `autodeploy.sh` | B 和 C | sing-box | 主脚本：B 端 SS-2022 入站 + AnyTLS 出站；C 端 AnyTLS 入站 |
-| `anytls-exit.sh` | 仅 C | anytls-go | C 端的另一种选择，**支持 padding scheme 定时轮换且不断连**（systemd，amd64 / arm64） |
+| `anytls-exit.sh` | 仅 C | anytls-go | C 端的另一种选择，**支持 padding scheme 按间隔轮换且不断连**（systemd，amd64 / arm64） |
 | `autodeploy-reality.sh` | B 和 C | sing-box | 变体：B → C 之间改用 VLESS + Reality + Vision |
 | `autodeploy-alpine.sh` | 仅 C | anytls-go | Alpine Linux（OpenRC）ARM64 出口，不含 padding 轮换 |
 | `ss2022-exit.sh` | 仅 C | shadowsocks-rust | C 端改用 SS-2022 出口，**不依赖 sing-box**，自动安装 shadowsocks-rust 最新正式版（systemd，amd64 / arm64） |
@@ -114,9 +114,9 @@ bash ss2022-exit.sh uninstall
 | `/etc/ss2022-exit/config.json` | ssserver 配置（root:ss-rust，权限 640） |
 | `ss2022-exit.service` | systemd 服务 |
 
-## 出口端 padding scheme 定时轮换（anytls-exit.sh）
+## 出口端 padding scheme 轮换（anytls-exit.sh）
 
-AnyTLS 用 padding scheme 控制每个会话开头若干个包的长度，以掩盖"TLS 套 TLS"的特征。上游默认的 scheme 是公开的，而且含有定长包（例如认证包恒为 64 字节）。`anytls-exit.sh` 默认**每 30 分钟**自动更换一次，也可以改为每天固定时间点。
+AnyTLS 用 padding scheme 控制每个会话开头若干个包的长度，以掩盖"TLS 套 TLS"的特征。上游默认的 scheme 是公开的，而且含有定长包（例如认证包恒为 64 字节）。`anytls-exit.sh` 默认**每 30 分钟**自动更换一次，间隔可以自定义。
 
 ```bash
 curl -O https://raw.githubusercontent.com/Cyli00/ss2anytls-autodeploy/refs/heads/main/anytls-exit.sh
@@ -128,8 +128,8 @@ bash anytls-exit.sh            # 安装 / 重装（保留端口、密码和当�
 - **只需要更新服务端。** 客户端每次新建会话都会上报自己当前 scheme 的 md5，服务端发现不一致，就通过 `cmdUpdatePaddingScheme` 下发新方案，之后的新会话都会使用它。B 端 sing-box、直连 C 端的 mihomo 都不需要任何改动，轮换频率也不受客户端限制。
 - **轮换不断连。** 安装的是本仓库 CI 构建的 anytls-go（上游 v0.0.13 + [`patches/anytls-go-sighup-reload.patch`](patches/anytls-go-sighup-reload.patch)），收到 SIGHUP 时热加载 scheme 文件，已建立的连接不受影响。相比之下，sing-box 的 reload 会关闭并重建整个实例，所有连接都会断开。
 - **出错不生效。** 每份新 scheme 都先经过严格校验，不合格就保留当前 scheme；之后才写入文件并热加载。
-- **开机补跑也安全。** 按固定时间点轮换时，timer 设了 `Persistent=true`，停机错过的轮换会在开机后补跑。为防止 SIGHUP 在服务刚启动、还没注册信号处理器时到达：补丁把信号注册放在 `main()` 第一行；轮换前会等服务进程至少运行 3 秒；服务配置了 `RestartForceExitStatus=SIGHUP`，万一被 SIGHUP 终止也会被自动拉起。
-- **定时与手动轮换不会冲突。** `rotate` 和 `pool` 用 `flock` 串行执行。
+- **紧跟重启的轮换也安全。** 为防止 SIGHUP 在服务刚启动、还没注册信号处理器时到达：补丁把信号注册放在 `main()` 第一行；轮换前会等服务进程至少运行 3 秒；服务配置了 `RestartForceExitStatus=SIGHUP`，万一被 SIGHUP 终止也会被自动拉起。
+- **自动与手动轮换不会冲突。** `rotate` 和 `pool` 用 `flock` 串行执行。
 
 ### 管理命令
 
@@ -159,20 +159,26 @@ anytls-padding pool [N]        # 重新生成 N 份固定 scheme（pool 模式�
 
 固定 scheme 不放在仓库里：仓库是公开的，写进去就等于公开了特征。
 
-### 自定义轮换时间
-
-二选一，重新运行安装即可切换：
+### 轮换间隔
 
 ```bash
-ROTATE_INTERVAL=30 bash anytls-exit.sh                                    # 每隔 30 分钟（默认）
-ROTATE_TIMES="06:00 15:00" ROTATE_TZ=Asia/Shanghai bash anytls-exit.sh    # 每天固定时间点
+ROTATE_INTERVAL=30 bash anytls-exit.sh    # 每隔 30 分钟（默认）
 ```
 
-- 设置会保存到 `config.env`，以后重装时如果没有再传这些变量，会沿用上次的值。所以**早先按 06:00 / 15:00 安装的 C 端，需要带上 `ROTATE_INTERVAL=30` 重新运行一次**才会改为每 30 分钟。
-- `ROTATE_INTERVAL` 的单位是分钟，取 5 ~ 1440 的整数。从 timer 启动时开始计时，不对齐整点，也与时区无关。
-- 按间隔轮换需要补丁版的热加载。退回上游原版时，每次轮换都会断开现有连接，所以会自动改用固定时间点；间隔设置仍然保留，装回补丁版后恢复。
-- `ROTATE_TIMES` 是空格分隔的 `HH:MM`（24 小时制）；`ROTATE_TZ` 必须是 `UTC` 或 `/usr/share/zoneinfo/` 下存在的时区名。格式不对或时区拼错（例如 `Asia/ShangHai`）会直接报错退出，不会悄悄按 UTC 计算。
-- 时区写进 systemd timer（`OnCalendar=... Asia/Shanghai`）。老版本 systemd 不支持时区写法时，会换算成服务器本地时间；遇到夏令时切换，需要重新运行安装。
+- 单位是分钟，取 5 ~ 1440 的整数。从上一次轮换开始计时，不对齐整点，也与时区无关；开机后先等满一个间隔。
+- 设置保存到 `config.env`，以后重装时如果没有再传，会沿用上次的值。
+- 按间隔轮换依赖补丁版的热加载。退回上游原版时，每次轮换都会断开现有连接，所以不自动轮换（`bash anytls-exit.sh rotate` 仍可手动轮换）；间隔设置保留，装回补丁版后恢复。
+
+#### 从每天固定时间点迁移
+
+早先的版本按每天固定时间点轮换（`ROTATE_TIMES` / `ROTATE_TZ`，例如 06:00 / 15:00），这种方式已经去掉。这类 C 端**直接重新运行一次 `bash anytls-exit.sh` 即可**，一路回车：
+
+- 端口、密码、`PADDING_MODE`、当前 scheme 和 pool 都保留；
+- `config.env` 中的 `ROTATE_TIMES` / `ROTATE_TZ` 被去掉，换成 `ROTATE_INTERVAL`（之前没有设置过时取默认 30）；
+- timer 的 `OnCalendar` + `Persistent=true` 换成按间隔触发，`Persistent` 留下的时间戳文件一并删除；
+- 距离上一次轮换已超过一个间隔时，重装完成后会立即补一次轮换，之后按间隔进行。
+
+重跑时再带上 `ROTATE_TIMES` / `ROTATE_TZ` 也不会报错，只会提示已忽略。重跑时如果补丁版下载失败，会继续使用已安装的补丁版，不会降级成上游原版。
 
 ### scheme 格式与随机生成规则
 
@@ -201,9 +207,11 @@ stop=8                             # 只处理第 0 ~ 7 个包
 
 定长分片（`lo == hi`）和超过 1400 字节的分片只给出警告。
 
-### 拒绝 UDP 443（QUIC）
+### 拒绝出站 QUIC（目标 UDP 443）
 
-AnyTLS 用 TCP 承载 UDP。QUIC 自带重传和拥塞控制，再套进 TCP 里，一丢包就容易变慢。所以补丁版服务端默认拒绝目标端口为 443 的 UDP（[`patches/anytls-go-reject-quic.patch`](patches/anytls-go-reject-quic.patch)）：浏览器等不到回应，会自动改用 TCP，并在一段时间内不再尝试 QUIC。在服务端拦截，所以 mihomo 等客户端不需要任何改动。
+AnyTLS 用 TCP 承载 UDP。QUIC 自带重传和拥塞控制，再套进 TCP 里，一丢包就容易变慢。所以补丁版服务端默认拒绝客户端经本节点**发往目标端口 443 的 UDP**（[`patches/anytls-go-reject-quic.patch`](patches/anytls-go-reject-quic.patch)）：浏览器等不到回应，会自动改用 TCP，并在一段时间内不再尝试 QUIC。在服务端拦截，所以 mihomo 等客户端不需要任何改动。
+
+这里的 443 是代理出去的目标端口，和 anytls 自己的监听端口无关：anytls 只监听 TCP，监听端口上本来就没有 UDP 可拦。
 
 ```bash
 REJECT_QUIC=0 bash anytls-exit.sh    # 放行
@@ -218,15 +226,15 @@ REJECT_QUIC=1 bash anytls-exit.sh    # 拒绝（默认）
 
 | 路径 | 说明 |
 | --- | --- |
-| `/etc/anytls/config.env` | 端口、密码、`PADDING_MODE`、`ROTATE_INTERVAL`、`ROTATE_TIMES`、`ROTATE_TZ`（权限 600） |
+| `/etc/anytls/config.env` | 端口、密码、`REJECT_QUIC`、`PADDING_MODE`、`ROTATE_INTERVAL`（权限 600） |
 | `/etc/anytls/padding.txt` | 当前生效的 scheme，权限 644 以便 nobody 读取（`padding.prev.txt` 为上一份） |
 | `/etc/anytls/padding-pool/` | pool 模式的固定 scheme |
 | `/usr/local/bin/anytls-padding` | 生成 / 校验 / 轮换工具 |
-| `anytls-padding-rotate.timer` / `.service` | 定时轮换 |
+| `anytls-padding-rotate.timer` / `.service` | 按间隔轮换 |
 
 ### 注意事项
 
-- 补丁版二进制由 [`.github/workflows/build-anytls-reload.yml`](.github/workflows/build-anytls-reload.yml) 构建：上游源码按 commit SHA 锁定，两个架构都检查热加载标记，只有 main 分支会发布到本仓库 Release `anytls-go-v0.0.13-reload`。安装时会校验 sha256。下载失败或指定了 `ANYTLS_VERSION` 时，会退回上游原版，此时轮换改为 restart，**现有连接会断开**。`bash anytls-exit.sh padding` 会显示当前是哪种。
+- 补丁版二进制由 [`.github/workflows/build-anytls-reload.yml`](.github/workflows/build-anytls-reload.yml) 构建：上游源码按 commit SHA 锁定，两个架构都检查热加载标记，只有 main 分支会发布到本仓库 Release `anytls-go-v0.0.13-reload`。安装时会校验 sha256。下载失败（且本机没有已装的补丁版）或指定了 `ANYTLS_VERSION` 时，会退回上游原版，此时不自动轮换；手动轮换改为 restart，**现有连接会断开**。`bash anytls-exit.sh padding` 会显示当前是哪种。
 - 补丁版的自签证书是 ECDSA P-256（[`patches/anytls-go-ecdsa-cert.patch`](patches/anytls-go-ecdsa-cert.patch)），上游原版是 RSA-2048。换证书只降低每次握手的 CPU 开销，对小机器或大量新建连接才有意义，不影响传输速度。
 - 上游原版收到 SIGHUP 会直接退出，systemd 也不会自动拉起，所以只有补丁版的服务才配置了 `ExecReload`。
 - B 端 sing-box 重启后，第一个会话仍使用默认 scheme，被服务端纠正后才会更新。这是协议本身的设计。
