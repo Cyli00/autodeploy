@@ -3,7 +3,8 @@
 # ==========================================
 # anytls-exit - 基于 anytls-go 的出口端一键部署脚本
 # 仅部署服务端 (anytls-server)，不依赖 sing-box
-# 附带 padding scheme 定时轮换：服务端热加载 (SIGHUP)，客户端经协议自动同步
+# 附带 padding scheme 按间隔轮换：服务端热加载 (SIGHUP)，客户端经协议自动同步
+# 旧版按每天固定时间点轮换的机器，重新运行本脚本即可自动迁移为按间隔轮换
 # ==========================================
 
 set -u
@@ -25,7 +26,9 @@ CONF_FILE="$CONF_DIR/config.env"
 SERVICE_NAME="anytls-server"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 NODE_NAME="anytls-exit"
-# 1 = 拒绝 UDP 443 (QUIC)，0 = 放行；未指定时沿用 config.env，默认 1。只有补丁版支持
+# 1 = 拒绝客户端经本节点发往「目标端口 UDP 443」的流量（即出站 QUIC），0 = 放行。
+# 拦的是代理出去的目的端口，与 anytls 自己的监听端口无关（anytls 只监听 TCP）。
+# 未指定时沿用 config.env，默认 1。只有补丁版支持
 REJECT_QUIC="${REJECT_QUIC:-}"
 
 # padding scheme 轮换
@@ -37,13 +40,11 @@ POOL_DIR="$CONF_DIR/padding-pool"
 ROTATE_UNIT="anytls-padding-rotate"
 ROTATE_SERVICE_FILE="/etc/systemd/system/${ROTATE_UNIT}.service"
 ROTATE_TIMER_FILE="/etc/systemd/system/${ROTATE_UNIT}.timer"
-# 轮换时间：未指定时沿用 config.env，再退回默认值
-ROTATE_INTERVAL="${ROTATE_INTERVAL:-}"   # 每隔多少分钟轮换一次，优先于 ROTATE_TIMES
-ROTATE_TIMES="${ROTATE_TIMES:-}"         # 固定时间点，空格分隔的 HH:MM
-ROTATE_TZ="${ROTATE_TZ:-}"
+# 旧版按固定时间点轮换时 Persistent=true 留下的时间戳，迁移和卸载时删除
+ROTATE_STAMP="/var/lib/systemd/timers/stamp-${ROTATE_UNIT}.timer"
+# 每隔多少分钟轮换一次：环境变量 > config.env > 默认值
+ROTATE_INTERVAL="${ROTATE_INTERVAL:-}"
 DEFAULT_ROTATE_INTERVAL="30"
-DEFAULT_ROTATE_TIMES="06:00 15:00"
-DEFAULT_ROTATE_TZ="Asia/Shanghai"
 
 TMP_DIR=""
 ARCH=""
@@ -226,15 +227,24 @@ install_patched_binary() {
     print_success "anytls-server (热加载版) 已安装到 $BIN_PATH"
 }
 
+# 打过 SIGHUP 补丁的 anytls-server 才支持热加载（CI 构建时会检查这个标记）
+binary_is_patched() {
+    grep -qa 'nothing to reload' "$BIN_PATH" 2>/dev/null
+}
+
 install_binary() {
     TMP_DIR=$(mktemp -d) || { print_error "创建临时目录失败"; exit 1; }
 
     # 显式指定 ANYTLS_VERSION 时按原逻辑安装上游原版
-    if [[ -z "${ANYTLS_VERSION:-}" ]] && install_patched_binary; then
-        return 0
-    fi
     if [[ -z "${ANYTLS_VERSION:-}" ]]; then
-        print_warn "改用上游原版：padding 轮换将以 restart 方式生效，轮换时现有连接会断开"
+        install_patched_binary && return 0
+        # 重跑时下载失败（网络抖动、Release 正在更新）：已装的补丁版继续用，不降级成上游原版
+        if binary_is_patched; then
+            BINARY_KIND="patched"
+            print_warn "继续使用已安装的热加载版 $BIN_PATH"
+            return 0
+        fi
+        print_warn "改用上游原版：不支持热加载，自动轮换将停用（否则每次轮换都会断开现有连接）"
     fi
 
     resolve_release
@@ -314,7 +324,7 @@ prompt_config() {
     REJECT_QUIC="${REJECT_QUIC:-$(read_conf REJECT_QUIC)}"
     REJECT_QUIC="${REJECT_QUIC:-1}"
     if [[ ! "$REJECT_QUIC" =~ ^[01]$ ]]; then
-        print_error "REJECT_QUIC 只能是 1（拒绝 UDP 443）或 0（放行）"
+        print_error "REJECT_QUIC 只能是 1（拒绝出站 UDP 443，即 QUIC）或 0（放行）"
         exit 1
     fi
 
@@ -322,68 +332,39 @@ prompt_config() {
     prompt_padding_mode
 }
 
-# 是否按间隔轮换。上游原版不支持热加载，每次轮换都要 restart、断开所有连接，
-# 所以原版一律按固定时间点轮换；config.env 里的间隔设置保留，装回补丁版后自动恢复
-use_interval() {
-    [[ -n "$ROTATE_INTERVAL" && "$BINARY_KIND" == "patched" ]]
+# 是否自动轮换。上游原版不支持热加载，每次轮换都要 restart、断开所有连接，
+# 所以原版不自动轮换；ROTATE_INTERVAL 照常写入 config.env，装回补丁版后自动恢复
+auto_rotate() {
+    [[ "$BINARY_KIND" == "patched" ]]
 }
 
-rotate_desc() {
-    if use_interval; then
-        echo "每 ${ROTATE_INTERVAL} 分钟"
-    else
-        echo "每天 ${ROTATE_TIMES// /、} ${ROTATE_TZ}"
-    fi
+valid_interval() {
+    [[ "$1" =~ ^[1-9][0-9]{0,3}$ ]] && (( $1 >= 5 && $1 <= 1440 ))
 }
 
-# 轮换时间与时区：环境变量 > config.env 中的旧值 > 默认值，并做严格校验
+# 轮换间隔：环境变量 > config.env 中的旧值 > 默认值。
+# 旧版只有每天固定时间点（config.env 里是 ROTATE_TIMES / ROTATE_TZ，没有或为空的 ROTATE_INTERVAL），
+# 这类机器重跑时取默认间隔；旧的时间点设置不再读取，write_config 重写时会一并去掉
 resolve_rotate_settings() {
-    local -a times
-    local t old_interval old_times
+    local old_interval
     old_interval=$(read_conf ROTATE_INTERVAL | tr -d '"')
-    old_times=$(read_conf ROTATE_TIMES | tr -d '"')
 
-    # 只传 ROTATE_TIMES 表示改回固定时间点；都没传就沿用旧设置，从未设置过才用默认间隔
-    if [[ -z "$ROTATE_INTERVAL" && -z "$ROTATE_TIMES" ]]; then
-        ROTATE_INTERVAL="$old_interval"
-        [[ -z "$old_interval" && -z "$old_times" ]] && ROTATE_INTERVAL="$DEFAULT_ROTATE_INTERVAL"
+    # 照着旧 README 带上这两个变量也不报错，只提示已忽略
+    if [[ -n "${ROTATE_TIMES:-}${ROTATE_TZ:-}" ]]; then
+        print_warn "已不再支持按每天固定时间点轮换，忽略 ROTATE_TIMES / ROTATE_TZ"
     fi
-    ROTATE_TIMES="${ROTATE_TIMES:-${old_times:-$DEFAULT_ROTATE_TIMES}}"
-    ROTATE_TZ="${ROTATE_TZ:-$(read_conf ROTATE_TZ | tr -d '"')}"
-    ROTATE_TZ="${ROTATE_TZ:-$DEFAULT_ROTATE_TZ}"
 
     if [[ -n "$ROTATE_INTERVAL" ]]; then
-        if [[ ! "$ROTATE_INTERVAL" =~ ^[1-9][0-9]{0,3}$ ]] || (( ROTATE_INTERVAL < 5 || ROTATE_INTERVAL > 1440 )); then
+        if ! valid_interval "$ROTATE_INTERVAL"; then
             print_error "ROTATE_INTERVAL 无效：'${ROTATE_INTERVAL}'（单位为分钟，5 ~ 1440 的整数）"
             exit 1
         fi
-        if ! use_interval; then
-            print_warn "上游原版每次轮换都会断开现有连接，改为固定时间点轮换（装上补丁版后恢复每 ${ROTATE_INTERVAL} 分钟）"
-        fi
-    fi
-
-    read -ra times <<< "$ROTATE_TIMES"
-    if (( ${#times[@]} == 0 )); then
-        print_error "ROTATE_TIMES 不能为空"
-        exit 1
-    fi
-    for t in "${times[@]}"; do
-        if [[ ! "$t" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
-            print_error "ROTATE_TIMES 中的时间无效：'$t'（格式为空格分隔的 HH:MM，例如 \"06:00 15:00\"）"
-            exit 1
-        fi
-    done
-    ROTATE_TIMES="${times[*]}"
-
-    # 按间隔轮换用不到时区
-    use_interval && return 0
-    # 拼错的时区（如 Asia/ShangHai）或缺少 tzdata 时，GNU date 会静默按 UTC 计算，必须在这里拦住
-    if [[ "$ROTATE_TZ" != "UTC" ]]; then
-        if [[ ! "$ROTATE_TZ" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] \
-            || [[ ! -f "/usr/share/zoneinfo/${ROTATE_TZ}" ]]; then
-            print_error "无效的时区：'${ROTATE_TZ}'（/usr/share/zoneinfo/${ROTATE_TZ} 不存在；请检查拼写，或先安装 tzdata）"
-            exit 1
-        fi
+    elif valid_interval "$old_interval"; then
+        ROTATE_INTERVAL="$old_interval"
+    else
+        # 手改坏的旧值不让重装失败，退回默认值
+        [[ -n "$old_interval" ]] && print_warn "config.env 中的 ROTATE_INTERVAL='${old_interval}' 无效，改用默认值 ${DEFAULT_ROTATE_INTERVAL}"
+        ROTATE_INTERVAL="$DEFAULT_ROTATE_INTERVAL"
     fi
 }
 
@@ -396,7 +377,7 @@ prompt_padding_mode() {
 
     if [[ -z "$PADDING_MODE" ]]; then
         [[ "$old_mode" == "pool" ]] && def=2 || def=1
-        echo -e "   Padding scheme 轮换模式 ($(rotate_desc))："
+        echo -e "   Padding scheme 轮换模式 (每 ${ROTATE_INTERVAL} 分钟)："
         echo -e "     [1] random - 每次随机生成新 scheme"
         echo -e "     [2] pool   - 本机生成 5 份固定 scheme 轮流使用"
         read -rp "   请选择 [默认 ${def}]: " choice
@@ -422,8 +403,6 @@ PASSWORD=${PASSWORD}
 REJECT_QUIC=${REJECT_QUIC}
 PADDING_MODE=${PADDING_MODE}
 ROTATE_INTERVAL=${ROTATE_INTERVAL}
-ROTATE_TIMES="${ROTATE_TIMES}"
-ROTATE_TZ="${ROTATE_TZ}"
 EOF
     chmod 600 "$CONF_FILE"
     umask 022
@@ -472,7 +451,7 @@ install_padding_tool() {
     cat > "$PADDING_TOOL" <<'PADDING_TOOL_EOF'
 #!/usr/bin/env bash
 # anytls-padding - AnyTLS padding scheme 生成 / 校验 / 轮换工具
-# 由 anytls-exit.sh 安装到 /usr/local/bin/anytls-padding，由 systemd timer 定时调用
+# 由 anytls-exit.sh 安装到 /usr/local/bin/anytls-padding，由 systemd timer 按间隔调用
 #
 # 用法:
 #   anytls-padding gen                 输出一份随机 scheme 到 stdout
@@ -714,7 +693,7 @@ binary_supports_reload() {
 }
 
 # 等服务进程至少运行 SETTLE_SECONDS 秒再发 SIGHUP。
-# 开机补跑 (Persistent=true) 时 timer 可能与 anytls-server 几乎同时启动，
+# 重装后 timer 可能紧跟着 anytls-server 的重启立即补一次轮换，
 # Type=simple 的服务一 exec 就算 active，此时 Go 进程可能还没注册信号处理器
 wait_server_settled() {
     local pid age try
@@ -823,38 +802,11 @@ init_padding() {
     "$PADDING_TOOL" rotate || { print_error "生成初始 padding scheme 失败"; exit 1; }
 }
 
-# 生成 OnCalendar 行。systemd 新版本支持在表达式后写时区；
-# 老版本不支持时，把时间换算成服务器本地时区（遇夏令时切换需重新运行安装）
-# ROTATE_TIMES / ROTATE_TZ 已在 resolve_rotate_settings 中校验过
-build_on_calendar() {
-    local -a times
-    local t spec local_t
-    read -ra times <<< "$ROTATE_TIMES"
-    for t in "${times[@]}"; do
-        spec="*-*-* ${t}:00 ${ROTATE_TZ}"
-        if systemd-analyze calendar "$spec" &>/dev/null; then
-            echo "OnCalendar=${spec}"
-        elif local_t=$(date -d "TZ=\"${ROTATE_TZ}\" ${t}" +%H:%M 2>/dev/null); then
-            print_warn "systemd 不支持时区写法，已换算为本机时间 ${local_t}（对应 ${ROTATE_TZ} ${t}）"
-            echo "OnCalendar=*-*-* ${local_t}:00"
-        else
-            print_error "无法把 ${ROTATE_TZ} ${t} 换算为本机时间"
-            return 1
-        fi
-    done
-}
-
+# 轮换 timer 一律按间隔触发。旧版写的是 OnCalendar + Persistent=true，这里整体覆盖：
+# daemon-reload 后 restart 即按新时间表计时，旧的 Persistent 时间戳一并删除
 write_rotate_timer() {
-    local schedule label
-    if use_interval; then
-        # 从 timer 启动起计时，与整点和时区无关；开机后先等满一个间隔，不需要补跑
-        schedule="OnActiveSec=${ROTATE_INTERVAL}min"$'\n'"OnUnitActiveSec=${ROTATE_INTERVAL}min"
-        label="every ${ROTATE_INTERVAL}min"
-    else
-        schedule=$(build_on_calendar) || exit 1
-        schedule+=$'\nPersistent=true'
-        label="${ROTATE_TIMES} ${ROTATE_TZ}"
-    fi
+    local legacy=0
+    grep -q '^OnCalendar=' "$ROTATE_TIMER_FILE" 2>/dev/null && legacy=1
 
     cat > "$ROTATE_SERVICE_FILE" <<EOF
 [Unit]
@@ -866,21 +818,35 @@ Type=oneshot
 ExecStart=${PADDING_TOOL} rotate
 EOF
 
+    # OnActiveSec 从 timer 启动起计时，OnUnitActiveSec 从上一次轮换起计时，与整点和时区无关。
+    # 开机后先等满一个间隔再轮换，不需要补跑。
+    # 重装时若上一次轮换已超过一个间隔（例如从固定时间点迁移过来），restart 后会马上补一次
     cat > "$ROTATE_TIMER_FILE" <<EOF
 [Unit]
-Description=Rotate AnyTLS padding scheme (${label})
+Description=Rotate AnyTLS padding scheme (every ${ROTATE_INTERVAL}min)
 
 [Timer]
-${schedule}
+OnActiveSec=${ROTATE_INTERVAL}min
+OnUnitActiveSec=${ROTATE_INTERVAL}min
 
 [Install]
 WantedBy=timers.target
 EOF
+    rm -f "$ROTATE_STAMP"
     systemctl daemon-reload
+
+    if ! auto_rotate; then
+        systemctl disable --now "${ROTATE_UNIT}.timer" >/dev/null 2>&1 || true
+        print_warn "上游原版不支持热加载，已停用自动轮换（手动轮换：bash $0 rotate，会断开现有连接）"
+        return 0
+    fi
     # restart 而不是 enable --now：重装时已运行的 timer 也会立即采用新时间表
     if systemctl enable "${ROTATE_UNIT}.timer" >/dev/null 2>&1 \
         && systemctl restart "${ROTATE_UNIT}.timer" >/dev/null 2>&1; then
-        print_success "padding 轮换定时器已启用 ($(rotate_desc))"
+        print_success "padding 轮换定时器已启用 (每 ${ROTATE_INTERVAL} 分钟)"
+        if (( legacy )); then
+            print_info "已从每天固定时间点轮换迁移为每 ${ROTATE_INTERVAL} 分钟（修改间隔：ROTATE_INTERVAL=分钟数 bash $0）"
+        fi
     else
         print_warn "padding 轮换定时器启用失败，请检查：systemctl status ${ROTATE_UNIT}.timer"
     fi
@@ -889,11 +855,11 @@ EOF
 show_padding() {
     [[ -x "$PADDING_TOOL" ]] || { print_error "未安装 padding 工具，请先执行安装"; exit 1; }
     "$PADDING_TOOL" show
-    if grep -qa 'nothing to reload' "$BIN_PATH" 2>/dev/null; then
-        print_info "anytls-server 支持热加载：轮换不会中断现有连接"
-    else
-        print_warn "anytls-server 为上游原版：轮换时会 restart，现有连接会断开"
+    if ! binary_is_patched; then
+        print_warn "anytls-server 为上游原版：不自动轮换；手动 rotate 会 restart，现有连接会断开"
+        return 0
     fi
+    print_info "anytls-server 支持热加载：轮换不会中断现有连接"
     if systemctl is-active --quiet "${ROTATE_UNIT}.timer"; then
         systemctl list-timers --all "${ROTATE_UNIT}.timer" --no-pager 2>/dev/null | head -n 2
     else
@@ -980,10 +946,12 @@ do_install() {
     check_systemd
     detect_arch
     install_dependencies
-    install_binary
 
+    # 先问完、校验完再动二进制：install_binary 会停掉正在运行的服务，
+    # 放在前面的话，重跑时输入有误退出或停在提示处，出口都会一直断着
     echo -e "\n${YELLOW}? 服务端配置${NC}"
     prompt_config
+    install_binary
     write_config
     install_padding_tool
     init_padding
@@ -995,16 +963,16 @@ do_install() {
     print_success "AnyTLS 出口服务已启动！"
     show_info
     if [[ "$BINARY_KIND" == "upstream" ]]; then
-        print_warn "当前为上游原版 anytls-server：padding 轮换时会 restart，现有连接会断开"
+        print_warn "当前为上游原版 anytls-server：不自动轮换 padding；能下载补丁版时重新运行本脚本即恢复每 ${ROTATE_INTERVAL} 分钟"
     fi
     if [[ "$REJECT_QUIC" == "1" ]]; then
         if grep -qa 'REJECT_QUIC' "$BIN_PATH" 2>/dev/null; then
-            print_info "已拒绝 UDP 443 (QUIC)，浏览器会改用 TCP；需要放行时运行：REJECT_QUIC=0 bash $0"
+            print_info "已拒绝经本节点出站、目标端口为 UDP 443 的流量 (QUIC)，浏览器会改用 TCP；需要放行时运行：REJECT_QUIC=0 bash $0"
         else
-            print_warn "当前 anytls-server 不支持拒绝 UDP 443，QUIC 会照常转发"
+            print_warn "当前 anytls-server 不支持拒绝出站 UDP 443，QUIC 会照常转发"
         fi
     fi
-    print_warn "云厂商的安全组/防火墙也需放行 TCP ${LISTEN_PORT}"
+    print_warn "云厂商的安全组/防火墙也需放行 TCP ${LISTEN_PORT}（anytls 只用 TCP，无需放行 UDP）"
     print_warn "管理命令：bash $0 {info|status|log|padding|rotate|uninstall}"
 }
 
@@ -1019,8 +987,8 @@ do_uninstall() {
     systemctl stop "${ROTATE_UNIT}.service" >/dev/null 2>&1 || true
     systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1
     rm -f "$SERVICE_FILE" "$BIN_PATH" "$ROTATE_SERVICE_FILE" "$ROTATE_TIMER_FILE" "$PADDING_TOOL"
-    # Persistent=true 的时间戳，不删的话日后重装会立即补跑一次
-    rm -f "/var/lib/systemd/timers/stamp-${ROTATE_UNIT}.timer"
+    # 旧版 Persistent=true 留下的时间戳
+    rm -f "$ROTATE_STAMP"
     rm -rf "$CONF_DIR"
     systemctl daemon-reload
     print_success "已卸载"
