@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # anytls-padding - AnyTLS padding scheme 生成 / 校验 / 轮换工具
-# 由 anytls-exit.sh 安装到 /usr/local/bin/anytls-padding，由 systemd timer 按间隔调用
+# 由 anytls-exit.sh 安装到 /usr/local/bin/anytls-padding。
+# systemd 下由 timer 按间隔调用 rotate；OpenRC（Alpine）下由常驻的 anytls-padding-rotate 服务运行 loop
 #
 # 用法:
 #   anytls-padding gen                 输出一份随机 scheme 到 stdout
@@ -8,6 +9,8 @@
 #   anytls-padding pool [N]            重新生成 N 份(默认 5)固定 scheme 到池中
 #   anytls-padding rotate              按 PADDING_MODE 换一份 scheme 并热加载
 #   anytls-padding show                显示当前 scheme 与 md5
+#   anytls-padding tick                距上次轮换满 ROTATE_INTERVAL 分钟才轮换（OpenRC 用）
+#   anytls-padding loop                每分钟执行一次 tick，不退出（OpenRC 服务用）
 
 set -u
 
@@ -26,6 +29,28 @@ MAX_RECORD=1400
 SETTLE_SECONDS=3
 
 log() { echo "[anytls-padding] $*" >&2; }
+
+# 服务管理：systemd，或 Alpine 等使用 OpenRC 的系统
+init_system() {
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        echo systemd
+    elif command -v rc-service >/dev/null 2>&1; then
+        echo openrc
+    else
+        echo none
+    fi
+}
+
+# svc is-active|reload|restart
+svc() {
+    case "$(init_system):$1" in
+        systemd:is-active) systemctl is-active --quiet "$SERVICE_NAME" ;;
+        systemd:*)         systemctl "$1" "$SERVICE_NAME" ;;
+        openrc:is-active)  rc-service "$SERVICE_NAME" status >/dev/null 2>&1 ;;
+        openrc:*)          rc-service "$SERVICE_NAME" "$1" >/dev/null ;;
+        *)                 return 1 ;;
+    esac
+}
 
 read_conf() {
     [[ -r "$CONF_FILE" ]] || return 0
@@ -247,7 +272,9 @@ binary_supports_reload() {
 wait_server_settled() {
     local pid age try
     for (( try = 0; try < 10; try++ )); do
-        pid=$(systemctl show -p MainPID "$SERVICE_NAME" 2>/dev/null | cut -d= -f2)
+        pid=""
+        # OpenRC 拿不到服务主进程号，直接按固定时间等待
+        [[ "$(init_system)" == systemd ]] && pid=$(systemctl show -p MainPID "$SERVICE_NAME" 2>/dev/null | cut -d= -f2)
         age=""
         if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
             age=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d '[:space:]')
@@ -286,16 +313,16 @@ do_rotate() {
     mv -f "$tmp" "$PADDING_FILE"
     log "新 scheme 已写入 (mode=$mode, md5=$(md5_of "$PADDING_FILE"))"
 
-    if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+    if ! svc is-active; then
         log "$SERVICE_NAME 未运行，下次启动时生效"
         return 0
     fi
     if binary_supports_reload; then
         wait_server_settled
-        systemctl reload "$SERVICE_NAME" && log "已热加载，现有连接不受影响"
+        svc reload && log "已热加载，现有连接不受影响"
     else
         log "警告：当前 anytls-server 不支持热加载，改为 restart（现有连接会断开）"
-        systemctl restart "$SERVICE_NAME"
+        svc restart
     fi
 }
 
@@ -315,6 +342,29 @@ do_show() {
     echo
 }
 
+# OpenRC 没有 systemd timer：常驻的轮换服务每分钟调用一次，距上次轮换（padding.txt 的修改时间）
+# 满 ROTATE_INTERVAL 分钟才轮换。上游原版不支持热加载，每次轮换都会断连，所以不自动轮换
+do_tick() {
+    local interval last now
+    binary_supports_reload || return 0
+    [[ -f "$PADDING_FILE" ]] || return 0
+    interval=$(read_conf ROTATE_INTERVAL | tr -d '"')
+    [[ "$interval" =~ ^[1-9][0-9]{0,3}$ ]] || interval=30
+    last=$(stat -c %Y "$PADDING_FILE" 2>/dev/null) || return 0
+    now=$(date +%s)
+    (( now - last >= interval * 60 )) || return 0
+    acquire_lock || return 1
+    do_rotate
+}
+
+do_loop() {
+    while :; do
+        sleep 60
+        # 子 shell 里执行：锁随子 shell 退出释放，不会一直占着、挡住手动 rotate
+        ( do_tick ) || true
+    done
+}
+
 case "${1:-}" in
     gen)      gen_scheme ;;
     validate) [[ -n "${2:-}" ]] || { log "用法：anytls-padding validate <file>"; exit 1; }
@@ -322,5 +372,7 @@ case "${1:-}" in
     pool)     acquire_lock || exit 1; regen_pool "${2:-5}" ;;
     rotate)   acquire_lock || exit 1; do_rotate ;;
     show)     do_show ;;
-    *)        echo "用法: anytls-padding {gen|validate <file>|pool [N]|rotate|show}"; exit 1 ;;
+    tick)     do_tick ;;
+    loop)     do_loop ;;
+    *)        echo "用法: anytls-padding {gen|validate <file>|pool [N]|rotate|show|tick|loop}"; exit 1 ;;
 esac
