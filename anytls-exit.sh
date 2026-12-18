@@ -32,7 +32,7 @@ NODE_NAME="anytls-exit"
 REJECT_QUIC="${REJECT_QUIC:-}"
 
 # padding scheme 轮换
-SELF_REPO="Cyli00/ss2anytls-autodeploy"
+SELF_REPO="Cyli00/autodeploy"
 PATCHED_RELEASE_TAG="anytls-go-v0.0.13-reload"   # 由 .github/workflows/build-anytls-reload.yml 构建
 PADDING_TOOL="/usr/local/bin/anytls-padding"
 PADDING_FILE="$CONF_DIR/padding.txt"

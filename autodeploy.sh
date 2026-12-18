@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # ==========================================
-# ss2anytls-autodeploy - Sing-box AnyTLS 部署脚本
+# autodeploy - 聚合入口：内置 sing-box SS-2022 → AnyTLS 的 B/C 部署，
+# 并从菜单调用仓库里的其他脚本（anytls-go 出口、SS-2022 出口、Reality 变体、Alpine 出口）
 # ==========================================
 
 # --- 颜色定义 ---
@@ -30,7 +31,7 @@ show_banner() {
     echo "                  __/ |                    "
     echo "                 |___/                     "
     echo -e "${CYAN} ==========================================================${NC}"
-    echo -e "${WHITE}      Sing-box Pure AnyTLS (No-Reality) Setup v2.3${NC}"
+    echo -e "${WHITE}      autodeploy 聚合部署菜单 v3.0${NC}"
     echo -e "${CYAN} ==========================================================${NC}"
     echo ""
 }
@@ -636,10 +637,189 @@ logic_B() {
     fi
 }
 
+# ==========================================
+# 聚合入口：从菜单或命令行调用仓库里的其他脚本
+# ==========================================
+
+# 其他脚本从这里下载。仓库 fork 或要试某个分支时可以改：
+#   AUTODEPLOY_REPO=you/autodeploy AUTODEPLOY_REF=dev bash autodeploy.sh
+AUTODEPLOY_REPO="${AUTODEPLOY_REPO:-Cyli00/autodeploy}"
+AUTODEPLOY_REF="${AUTODEPLOY_REF:-main}"
+
+# 子脚本放在本脚本旁边；用 bash <(curl ...) 这类方式运行、本脚本不是普通文件时，放到固定目录
+script_dir() {
+    local self="${BASH_SOURCE[0]}"
+    if [[ -f "$self" ]]; then
+        (cd "$(dirname "$self")" && pwd)
+    else
+        echo "/usr/local/share/autodeploy"
+    fi
+}
+
+# 找到子脚本并输出它的路径：
+# - 在仓库的 git 工作区里运行（或设置了 AUTODEPLOY_OFFLINE=1）时，直接用旁边的文件，保证与本脚本同一版本
+# - 否则下载最新版到本脚本旁边（先下到临时文件并做语法检查，通过才替换），下载失败时退回已有的本地副本
+resolve_script() {
+    local name="$1"
+    local interp="$2"
+    local dir local_copy url tmp
+
+    dir=$(script_dir)
+    local_copy="$dir/$name"
+
+    if [[ -f "$local_copy" ]] && { [[ -e "$dir/.git" ]] || [[ "${AUTODEPLOY_OFFLINE:-0}" == "1" ]]; }; then
+        echo "$local_copy"
+        return 0
+    fi
+
+    if command -v curl &> /dev/null && mkdir -p "$dir" 2>/dev/null && tmp=$(mktemp "$dir/.${name}.XXXXXX" 2>/dev/null); then
+        url="https://raw.githubusercontent.com/${AUTODEPLOY_REPO}/${AUTODEPLOY_REF}/${name}"
+        print_info "下载 $name ($AUTODEPLOY_REPO@$AUTODEPLOY_REF)..."
+        if curl -fsSL --max-time 30 "$url" -o "$tmp" \
+            && [[ -s "$tmp" ]] \
+            && head -n 1 "$tmp" | grep -q '^#!' \
+            && "$interp" -n "$tmp" 2>/dev/null \
+            && chmod 755 "$tmp" \
+            && mv -f "$tmp" "$local_copy"; then
+            print_success "已保存到 $local_copy"
+            echo "$local_copy"
+            return 0
+        fi
+        rm -f "$tmp"
+    fi
+
+    if [[ -f "$local_copy" ]]; then
+        print_warn "下载 $name 失败，使用本地已有的副本：$local_copy"
+        echo "$local_copy"
+        return 0
+    fi
+
+    print_error "无法获取 $name：请检查网络，或把它和本脚本放在同一目录后重试"
+    return 1
+}
+
+# 交给子脚本执行。用 exec，子脚本提示里的 "bash $0 ..." 会指向保存下来的那份文件
+run_script() {
+    local name="$1"
+    local interp="$2"
+    shift 2
+    local path
+    path=$(resolve_script "$name" "$interp") || exit 1
+    echo ""
+    exec "$interp" "$path" "$@"
+}
+
+# 子菜单：每一项写成 "子命令|说明"，选中后以该子命令运行子脚本
+run_submenu() {
+    local title="$1"
+    local name="$2"
+    shift 2
+    local items=("$@")
+    local i sub choice
+
+    echo -e "\n${WHITE}>>> ${title}${NC} ${CYAN}(${name})${NC}"
+    for i in "${!items[@]}"; do
+        printf '  %d. %s\n' "$((i + 1))" "${items[$i]#*|}"
+    done
+    echo "  0. 返回 / 退出"
+    read -rp "Choice [0-${#items[@]}]: " choice
+
+    if [[ -z "$choice" || "$choice" == "0" ]]; then
+        exit 0
+    fi
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( 10#$choice > ${#items[@]} )); then
+        print_error "无效选项：$choice"
+        exit 1
+    fi
+    sub="${items[$((10#$choice - 1))]%%|*}"
+    run_script "$name" bash "$sub"
+}
+
+menu_anytls_exit() {
+    run_submenu "C 出口：anytls-go + padding 轮换" anytls-exit.sh \
+        "install|安装 / 重装（保留端口、密码和当前 scheme）" \
+        "info|连接信息 / URI" \
+        "padding|查看当前 padding scheme 与下次轮换时间" \
+        "rotate|立即轮换一次 padding scheme" \
+        "status|服务状态" \
+        "log|服务与轮换日志" \
+        "uninstall|卸载"
+}
+
+menu_ss2022_exit() {
+    run_submenu "C 出口：SS-2022（shadowsocks-rust）" ss2022-exit.sh \
+        "install|安装 / 重装（保留端口、加密方式和密钥）" \
+        "info|连接信息 / URI / sing-box 出站片段" \
+        "update|升级 ssserver 到最新正式版" \
+        "version|当前 ssserver 版本" \
+        "status|服务状态" \
+        "log|服务日志" \
+        "uninstall|卸载"
+}
+
+show_usage() {
+    cat <<EOF
+用法: bash autodeploy.sh [命令] [参数...]
+
+不带命令时显示交互菜单。命令：
+  relay  | b               B 中转：添加 SS-2022 → AnyTLS 线路（sing-box）
+  exit   | c               C 出口：添加 AnyTLS 入站（sing-box）
+  anytls-exit [子命令]     C 出口：anytls-go + padding 轮换，子命令同 anytls-exit.sh
+                           (install|info|status|log|padding|rotate|uninstall)
+  ss2022 [子命令]          C 出口：SS-2022 / shadowsocks-rust，子命令同 ss2022-exit.sh
+                           (install|info|status|log|update|version|uninstall)
+  reality                  B / C：VLESS + Reality + Vision（autodeploy-reality.sh）
+  alpine                   C 出口：Alpine Linux ARM64 / OpenRC（autodeploy-alpine.sh）
+  help                     显示本帮助
+
+环境变量：
+  AUTODEPLOY_REPO / AUTODEPLOY_REF   子脚本的下载来源（默认 Cyli00/autodeploy@main）
+  AUTODEPLOY_OFFLINE=1               不下载，直接用本脚本旁边的子脚本
+  其他变量（PORT、ROTATE_INTERVAL、REJECT_QUIC 等）会原样传给子脚本
+EOF
+}
+
+main_menu() {
+    show_banner
+    echo -e "${WHITE} sing-box：SS-2022 → AnyTLS（本脚本内置）${NC}"
+    echo "  1. B 中转 (Relay)  - 添加一条到 C 的线路"
+    echo "  2. C 出口 (Exit)   - 添加 AnyTLS 入站"
+    echo -e "${WHITE} 其他出口 / 变体（自动下载对应脚本）${NC}"
+    echo "  3. C 出口：anytls-go，padding 按间隔轮换     [anytls-exit.sh]"
+    echo "  4. C 出口：SS-2022，shadowsocks-rust         [ss2022-exit.sh]"
+    echo "  5. B / C：VLESS + Reality + Vision           [autodeploy-reality.sh]"
+    echo "  6. C 出口：Alpine Linux ARM64 / OpenRC       [autodeploy-alpine.sh]"
+    echo "  0. 退出"
+    read -p "Choice [0-6]: " choice
+    case "$choice" in
+        1) logic_B ;;
+        2) logic_C ;;
+        3) menu_anytls_exit ;;
+        4) menu_ss2022_exit ;;
+        5) run_script autodeploy-reality.sh bash ;;
+        6) run_script autodeploy-alpine.sh sh ;;
+        ""|0) exit 0 ;;
+        *) print_error "无效选项：$choice"; exit 1 ;;
+    esac
+}
+
+case "${1:-}" in
+    help|-h|--help) show_usage; exit 0 ;;
+esac
+
 check_root
-show_banner
 # 放在菜单之前：已部署的机器只要运行一次脚本就会处理，不需要再添加线路
 remove_sample_inbound
-echo -e "Select Mode:\n 1. (Relay) - Add Route\n 2. (Exit) - Setup AnyTLS"
-read -p "Choice [1/2]: " choice
-case "$choice" in 1) logic_B ;; 2) logic_C ;; *) exit 1 ;; esac
+
+cmd="${1:-}"
+[[ $# -gt 0 ]] && shift
+case "$cmd" in
+    "")             main_menu ;;
+    relay|b|B)      show_banner; logic_B ;;
+    exit|c|C)       show_banner; logic_C ;;
+    anytls-exit)    run_script anytls-exit.sh bash "$@" ;;
+    ss2022|ss2022-exit) run_script ss2022-exit.sh bash "$@" ;;
+    reality)        run_script autodeploy-reality.sh bash "$@" ;;
+    alpine)         run_script autodeploy-alpine.sh sh "$@" ;;
+    *)              print_error "未知命令：$cmd"; show_usage >&2; exit 1 ;;
+esac

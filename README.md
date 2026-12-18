@@ -1,44 +1,91 @@
-# ss2anytls-autodeploy
+# autodeploy
 
-一键在公网服务器 B（中转）和服务器 C（出口）之间部署 SS → AnyTLS 隧道。
-Autodeploy ss-anytls tunnel between server B (relay) &amp; C (exit).
+一键在公网服务器 B（中转）和服务器 C（出口）之间部署代理隧道。`autodeploy.sh` 是统一入口：一个菜单里就能完成 B 端中转、各种 C 端出口的安装和日常管理。
+One-stop deploy script for a relay (B) → exit (C) tunnel: sing-box / anytls-go / shadowsocks-rust, all from one menu.
 
 ```
-用户 ──SS-2022──▶ B (中转, sing-box) ──AnyTLS──▶ C (出口) ──▶ 互联网
+用户 ──SS-2022──▶ B (中转, sing-box) ──AnyTLS / SS-2022 / Reality──▶ C (出口) ──▶ 互联网
 ```
-
-## 脚本一览
-
-| 脚本 | 部署位置 | 内核 | 说明 |
-| --- | --- | --- | --- |
-| `autodeploy.sh` | B 和 C | sing-box | 主脚本：B 端 SS-2022 入站 + AnyTLS 出站；C 端 AnyTLS 入站 |
-| `anytls-exit.sh` | 仅 C | anytls-go | C 端的另一种选择，**支持 padding scheme 按间隔轮换且不断连**（systemd，amd64 / arm64） |
-| `autodeploy-reality.sh` | B 和 C | sing-box | 变体：B → C 之间改用 VLESS + Reality + Vision |
-| `autodeploy-alpine.sh` | 仅 C | anytls-go | Alpine Linux（OpenRC）ARM64 出口，不含 padding 轮换 |
-| `ss2022-exit.sh` | 仅 C | shadowsocks-rust | C 端改用 SS-2022 出口，**不依赖 sing-box**，自动安装 shadowsocks-rust 最新正式版（systemd，amd64 / arm64） |
-
-B 端始终使用 `autodeploy.sh`；C 端可以在 `autodeploy.sh` 的 `[2] C (Exit)` 和 `anytls-exit.sh` 之间任选其一，两者都与 B 端兼容。
 
 ## 快速开始
 
 ```bash
-curl -O https://raw.githubusercontent.com/Cyli00/ss2anytls-autodeploy/refs/heads/main/autodeploy.sh
-chmod +x autodeploy.sh
+curl -O https://raw.githubusercontent.com/Cyli00/autodeploy/refs/heads/main/autodeploy.sh
 bash autodeploy.sh
 ```
 
-### 模式说明
+需要 root 权限。只下载这一个文件就够了：选到其他脚本的功能时，会自动从本仓库下载对应脚本，保存在 `autodeploy.sh` 旁边再运行。
 
-- **[1] B (Relay)**：中转服务器，运行 SS-2022 入站，通过 AnyTLS 出站连接到服务器 C
-- **[2] C (Exit)**：出口服务器，运行 AnyTLS 入站，需要公网 IP
+### 菜单
+
+```
+ sing-box：SS-2022 → AnyTLS（本脚本内置）
+  1. B 中转 (Relay)  - 添加一条到 C 的线路
+  2. C 出口 (Exit)   - 添加 AnyTLS 入站
+ 其他出口 / 变体（自动下载对应脚本）
+  3. C 出口：anytls-go，padding 按间隔轮换     [anytls-exit.sh]
+  4. C 出口：SS-2022，shadowsocks-rust         [ss2022-exit.sh]
+  5. B / C：VLESS + Reality + Vision           [autodeploy-reality.sh]
+  6. C 出口：Alpine Linux ARM64 / OpenRC       [autodeploy-alpine.sh]
+  0. 退出
+```
+
+选 3 或 4 会进入二级菜单，包含安装 / 重装、连接信息、状态、日志、卸载等，与对应脚本的管理命令一一对应（anytls-exit 还有 padding 查看和立即轮换，ss2022-exit 还有升级和查看版本）。
+
+### 命令行用法
+
+不想走菜单时，可以直接带命令运行，适合写进文档或自动化：
+
+```bash
+bash autodeploy.sh relay              # 同菜单 1（也可写 b）
+bash autodeploy.sh exit               # 同菜单 2（也可写 c）
+bash autodeploy.sh anytls-exit        # 安装 anytls-go 出口；后面可接 info / status / log / padding / rotate / uninstall
+bash autodeploy.sh anytls-exit rotate
+bash autodeploy.sh ss2022             # 安装 SS-2022 出口；后面可接 info / status / log / update / version / uninstall
+bash autodeploy.sh ss2022 update
+bash autodeploy.sh reality            # Reality 变体（进入它自己的 B / C 菜单）
+bash autodeploy.sh alpine             # Alpine ARM64 出口
+bash autodeploy.sh help
+```
+
+环境变量会原样传给子脚本，所以各脚本原有的无人值守写法照样可用，例如：
+
+```bash
+ROTATE_INTERVAL=60 REJECT_QUIC=0 bash autodeploy.sh anytls-exit
+PORT=8388 bash autodeploy.sh ss2022
+```
+
+### 子脚本从哪里来
+
+- 默认每次都下载 `Cyli00/autodeploy` 仓库 `main` 分支上的最新版，下载后先做语法检查，通过才替换本地文件；下载失败时退回本地已有的副本。
+- 在本仓库的 git 工作区里运行（例如 `git clone` 后），直接使用同目录下的脚本，不下载，保证和 `autodeploy.sh` 是同一版本。
+- `AUTODEPLOY_OFFLINE=1`：不下载，只用 `autodeploy.sh` 旁边已有的脚本。
+- `AUTODEPLOY_REPO=你的用户名/autodeploy AUTODEPLOY_REF=分支名`：从 fork 或其他分支下载。
+- 用 `bash <(curl ...)` 这类方式运行时，子脚本保存在 `/usr/local/share/autodeploy/`。
+
+## 脚本一览
+
+每个脚本仍然可以单独下载、单独运行，用法和以前一样；`autodeploy.sh` 只是把它们放进同一个菜单。
+
+| 脚本 | 菜单 | 部署位置 | 内核 | 说明 |
+| --- | --- | --- | --- | --- |
+| `autodeploy.sh` | 1、2 | B 和 C | sing-box | 统一入口；内置 B 端 SS-2022 入站 + AnyTLS 出站、C 端 AnyTLS 入站 |
+| `anytls-exit.sh` | 3 | 仅 C | anytls-go | C 端的另一种选择，**支持 padding scheme 按间隔轮换且不断连**（systemd，amd64 / arm64） |
+| `ss2022-exit.sh` | 4 | 仅 C | shadowsocks-rust | C 端改用 SS-2022 出口，**不依赖 sing-box**，自动安装 shadowsocks-rust 最新正式版（systemd，amd64 / arm64） |
+| `autodeploy-reality.sh` | 5 | B 和 C | sing-box | 变体：B → C 之间改用 VLESS + Reality + Vision |
+| `autodeploy-alpine.sh` | 6 | 仅 C | anytls-go | Alpine Linux（OpenRC）ARM64 出口，不含 padding 轮换 |
+| `anytls-padding.sh` | - | 仅 C | - | padding scheme 生成 / 校验 / 轮换工具，由 `anytls-exit.sh` 安装到 `/usr/local/bin/anytls-padding` |
+
+B 端始终使用菜单 1；C 端可以在菜单 2（sing-box）和菜单 3（anytls-go，可轮换 padding）之间任选其一，两者都与 B 端兼容。
+
+> Alpine 默认没有 bash。在 Alpine 上要么先 `apk add bash curl` 再用 `autodeploy.sh`，要么像以前一样直接运行 `sh autodeploy-alpine.sh`。
 
 ### 建议流程
 
-1. **在服务器 C** 运行脚本，选择 `[2] (Exit)`，按提示设置端口和 Tag
-   （如需 padding 轮换，改为运行 `anytls-exit.sh`，见下文）
+1. **在服务器 C** 运行 `bash autodeploy.sh`，选择 `2`（sing-box）或 `3`（anytls-go，支持 padding 轮换），按提示设置端口
 2. 复制显示的 IP、Port、Password（以及 AnyTLS URI）
-3. **在服务器 B** 运行脚本，选择 `[1] (Relay)`
-4. 粘贴 C 的信息，设置本地端口和节点名称（C 使用 `anytls-exit.sh` 时，SNI 留空即可）
+3. **在服务器 B** 运行 `bash autodeploy.sh`，选择 `1`
+4. 粘贴 C 的信息，设置本地端口和节点名称（C 使用 anytls-go 时，SNI 留空即可）
 5. 获得 SS URI 链接，分享给用户直接导入客户端
 
 ### 输出说明
@@ -78,9 +125,11 @@ ss -lntp | grep ':8080 .*sing-box'
 ```
 
 ```bash
-curl -O https://raw.githubusercontent.com/Cyli00/ss2anytls-autodeploy/refs/heads/main/ss2022-exit.sh
+curl -O https://raw.githubusercontent.com/Cyli00/autodeploy/refs/heads/main/ss2022-exit.sh
 bash ss2022-exit.sh            # 安装 / 重装（保留端口、加密方式和密钥）
 ```
+
+也可以用统一入口：`bash autodeploy.sh` 选 `4`，或 `bash autodeploy.sh ss2022 [子命令]`，子命令与下面的管理命令相同。
 
 - **版本**：每次安装都通过 GitHub 查询 shadowsocks-rust 最新正式版（API 限流时改从 `releases/latest` 的跳转地址解析，都失败时回退到脚本内置版本）。下载的是静态链接的 musl 构建，不受系统 glibc 版本影响，并用 release 自带的 `.sha256` 校验。指定版本：`SS_VERSION=v1.24.0 bash ss2022-exit.sh`。
 - **加密方式**：`2022-blake3-aes-128-gcm`（默认，与 B 端一致）、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`。密钥按加密方式随机生成（16 / 32 字节 base64）；手动输入时会校验 base64 格式和解码后的长度。
@@ -119,9 +168,11 @@ bash ss2022-exit.sh uninstall
 AnyTLS 用 padding scheme 控制每个会话开头若干个包的长度，以掩盖"TLS 套 TLS"的特征。上游默认的 scheme 是公开的，而且含有定长包（例如认证包恒为 64 字节）。`anytls-exit.sh` 默认**每 30 分钟**自动更换一次，间隔可以自定义。
 
 ```bash
-curl -O https://raw.githubusercontent.com/Cyli00/ss2anytls-autodeploy/refs/heads/main/anytls-exit.sh
+curl -O https://raw.githubusercontent.com/Cyli00/autodeploy/refs/heads/main/anytls-exit.sh
 bash anytls-exit.sh            # 安装 / 重装（保留端口、密码和当前 scheme）
 ```
+
+也可以用统一入口：`bash autodeploy.sh` 选 `3`，或 `bash autodeploy.sh anytls-exit [子命令]`，子命令与下面的管理命令相同。
 
 ### 工作原理
 
