@@ -20,19 +20,10 @@ SB_CERT_DIR="/etc/sing-box/certs"
 # --- 辅助函数 ---
 
 show_banner() {
-    clear
-    echo -e "${CYAN}"
-    echo "   _____ _                 ____            "
-    echo "  / ____(_)               |  _ \           "
-    echo " | (___  _ _ __   __ _    | |_) | _____  __"
-    echo "  \___ \| | '_ \ / _\` |   |  _ < / _ \ \/ /"
-    echo "  ____) | | | | | (_| |   | |_) | (_) >  < "
-    echo " |_____/|_|_| |_|\__, |   |____/ \___/_/\_\\"
-    echo "                  __/ |                    "
-    echo "                 |___/                     "
-    echo -e "${CYAN} ==========================================================${NC}"
-    echo -e "${WHITE}      autodeploy 聚合部署菜单 v3.0${NC}"
-    echo -e "${CYAN} ==========================================================${NC}"
+    clear 2>/dev/null || true
+    echo -e "${CYAN} ══════════════════════════════════════════════════════${NC}"
+    echo -e "${WHITE}   autodeploy · B 中转 / C 出口一键部署 v3.1${NC}"
+    echo -e "${CYAN} ══════════════════════════════════════════════════════${NC}"
     echo ""
 }
 
@@ -452,7 +443,7 @@ logic_C() {
         echo -e "${YELLOW}╠══════════════════════════════════════════════╣${NC}"
         echo -e "${YELLOW}║${NC}  1. 复制上方的 IP、Port、Password           ${YELLOW}║${NC}"
         echo -e "${YELLOW}║${NC}  2. 登录到服务器 B (中转服务器)             ${YELLOW}║${NC}"
-        echo -e "${YELLOW}║${NC}  3. 运行本脚本并选择 [1] B (Relay)          ${YELLOW}║${NC}"
+        echo -e "${YELLOW}║${NC}  3. 运行本脚本：部署 B 中转 → 1            ${YELLOW}║${NC}"
         echo -e "${YELLOW}║${NC}  4. 粘贴上方信息以建立 B → C 隧道           ${YELLOW}║${NC}"
         echo -e "${YELLOW}║${NC}  5. 可再次运行本脚本添加更多 C 端口         ${YELLOW}║${NC}"
         echo -e "${YELLOW}╚══════════════════════════════════════════════╝${NC}\n"
@@ -646,6 +637,16 @@ logic_B() {
 AUTODEPLOY_REPO="${AUTODEPLOY_REPO:-Cyli00/autodeploy}"
 AUTODEPLOY_REF="${AUTODEPLOY_REF:-main}"
 
+# 各出口脚本安装后的固定位置，用来显示本机状态
+ANYTLS_BIN="/usr/local/bin/anytls-server"
+ANYTLS_CONF="/etc/anytls/config.env"
+SS_BIN="/usr/local/bin/ssserver"
+SS_CONF="/etc/ss2022-exit/config.env"
+LEGACY_ALPINE_SERVICE="/etc/init.d/anytls"
+
+# 本次运行中已经找到的子脚本，避免同一个脚本重复下载
+declare -A RESOLVED_SCRIPTS=()
+
 # 子脚本放在本脚本旁边；用 bash <(curl ...) 这类方式运行、本脚本不是普通文件时，放到固定目录
 script_dir() {
     local self="${BASH_SOURCE[0]}"
@@ -698,63 +699,319 @@ resolve_script() {
     return 1
 }
 
-# 交给子脚本执行。用 exec，子脚本提示里的 "bash $0 ..." 会指向保存下来的那份文件
-run_script() {
-    local name="$1"
-    local interp="$2"
+script_path() {
+    local name="$1" interp="$2"
+    if [[ -z "${RESOLVED_SCRIPTS[$name]:-}" ]]; then
+        RESOLVED_SCRIPTS[$name]=$(resolve_script "$name" "$interp") || return 1
+    fi
+    echo "${RESOLVED_SCRIPTS[$name]}"
+}
+
+# 命令行用法：交给子脚本后不再回来（exec），退出码就是子脚本的
+exec_script() {
+    local name="$1" interp="$2" path
     shift 2
-    local path
-    path=$(resolve_script "$name" "$interp") || exit 1
-    echo ""
+    path=$(script_path "$name" "$interp") || exit 1
     exec "$interp" "$path" "$@"
 }
 
-# 子菜单：每一项写成 "子命令|说明"，选中后以该子命令运行子脚本
-run_submenu() {
-    local title="$1"
-    local name="$2"
+# 菜单用法：运行子脚本，结束后回到菜单
+run_script() {
+    local name="$1" interp="$2" path
     shift 2
-    local items=("$@")
-    local i sub choice
+    path=$(script_path "$name" "$interp") || return 1
+    echo ""
+    "$interp" "$path" "$@"
+}
 
-    echo -e "\n${WHITE}>>> ${title}${NC} ${CYAN}(${name})${NC}"
-    for i in "${!items[@]}"; do
-        printf '  %d. %s\n' "$((i + 1))" "${items[$i]#*|}"
+# --- 本机状态 ---
+
+init_system() {
+    if command -v systemctl &> /dev/null && [[ -d /run/systemd/system ]]; then
+        echo systemd
+    elif command -v rc-service &> /dev/null; then
+        echo openrc
+    else
+        echo none
+    fi
+}
+
+service_running() {
+    case "$(init_system)" in
+        systemd) systemctl is-active --quiet "$1" ;;
+        openrc)  rc-service "$1" status >/dev/null 2>&1 ;;
+        *)       return 1 ;;
+    esac
+}
+
+conf_value() {
+    [[ -r "$1" ]] || return 0
+    grep -m1 "^$2=" "$1" | cut -d= -f2-
+}
+
+anytls_installed()  { [[ -x "$ANYTLS_BIN" && -f "$ANYTLS_CONF" ]]; }
+ss2022_installed()  { [[ -x "$SS_BIN" && -f "$SS_CONF" ]]; }
+singbox_installed() { command -v sing-box &> /dev/null; }
+
+run_state() {
+    if service_running "$1"; then
+        echo -e "${GREEN}运行中${NC}"
+    else
+        echo -e "${RED}未运行${NC}"
+    fi
+}
+
+quic_state() {
+    if [[ "$(conf_value "$ANYTLS_CONF" REJECT_QUIC)" == "0" ]]; then
+        echo "放行"
+    else
+        echo "拒绝"
+    fi
+}
+
+singbox_inbound_count() {
+    if command -v jq &> /dev/null && [[ -s "$SB_CONFIG" ]]; then
+        jq '[.inbounds[]? | select(.tag != null)] | length' "$SB_CONFIG" 2>/dev/null
+    fi
+}
+
+show_status() {
+    local count any=0
+    echo -e "${WHITE} 本机已安装${NC}"
+    if anytls_installed; then
+        any=1
+        echo -e "  AnyTLS 出口 · anytls-go    $(run_state anytls-server)  端口 $(conf_value "$ANYTLS_CONF" LISTEN_PORT)  每 $(conf_value "$ANYTLS_CONF" ROTATE_INTERVAL) 分钟轮换  QUIC $(quic_state)"
+    fi
+    if ss2022_installed; then
+        any=1
+        echo -e "  SS-2022 出口 · ssserver    $(run_state ss2022-exit)  端口 $(conf_value "$SS_CONF" LISTEN_PORT)"
+    fi
+    if singbox_installed; then
+        any=1
+        count=$(singbox_inbound_count)
+        echo -e "  sing-box                   $(run_state sing-box)  ${count:-?} 个入站"
+    fi
+    if [[ -f "$LEGACY_ALPINE_SERVICE" ]]; then
+        any=1
+        echo -e "  旧版 Alpine AnyTLS 出口     $(run_state anytls)  ${YELLOW}可用「部署 C 出口 → 1」重装，端口和密码沿用，并获得 padding 轮换${NC}"
+    fi
+    (( any )) || echo "  （还没有安装任何服务）"
+    echo ""
+}
+
+# --- 菜单 ---
+
+# 读一个选项；读不到（标准输入已结束）时退出，避免菜单空转
+ask() {
+    local prompt="$1"
+    REPLY=""
+    read -rp "$prompt" REPLY || { echo ""; exit 0; }
+}
+
+pause() {
+    echo ""
+    read -rp "按回车返回菜单..." _ || exit 0
+}
+
+# 一级菜单里选中的功能执行完后，停一下让人看清输出，再回到菜单
+then_pause() {
+    "$@"
+    pause
+}
+
+menu_exit() {
+    while true; do
+        show_banner
+        echo -e "${WHITE} 部署 C 出口${NC}（先在 C 上部署，再去 B 上对接）\n"
+        echo "  1. AnyTLS · anytls-go        推荐：padding 按间隔轮换、可拒绝 QUIC"
+        echo "                               systemd / OpenRC（含 Alpine），amd64 / arm64"
+        echo "  2. AnyTLS · sing-box         同一台机器可添加多个入站"
+        echo "  3. SS-2022 · shadowsocks-rust  不依赖 sing-box；B 端需手动加出站片段"
+        echo "  4. VLESS Reality · sing-box  B 端要选「部署 B 中转 → 2」"
+        echo ""
+        echo "  0. 返回"
+        ask "选择 [0-4]: "
+        case "$REPLY" in
+            1) then_pause run_script anytls-exit.sh bash install ;;
+            2) then_pause logic_C ;;
+            3) then_pause run_script ss2022-exit.sh bash install ;;
+            4) then_pause run_script autodeploy-reality.sh bash exit ;;
+            ""|0) return 0 ;;
+            *) print_error "无效选项：$REPLY"; sleep 1 ;;
+        esac
     done
-    echo "  0. 返回 / 退出"
-    read -rp "Choice [0-${#items[@]}]: " choice
-
-    if [[ -z "$choice" || "$choice" == "0" ]]; then
-        exit 0
-    fi
-    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( 10#$choice > ${#items[@]} )); then
-        print_error "无效选项：$choice"
-        exit 1
-    fi
-    sub="${items[$((10#$choice - 1))]%%|*}"
-    run_script "$name" bash "$sub"
 }
 
-menu_anytls_exit() {
-    run_submenu "C 出口：anytls-go + padding 轮换" anytls-exit.sh \
-        "install|安装 / 重装（保留端口、密码和当前 scheme）" \
-        "info|连接信息 / URI" \
-        "padding|查看当前 padding scheme 与下次轮换时间" \
-        "rotate|立即轮换一次 padding scheme" \
-        "status|服务状态" \
-        "log|服务与轮换日志" \
-        "uninstall|卸载"
+menu_relay() {
+    while true; do
+        show_banner
+        echo -e "${WHITE} 部署 B 中转${NC}（用户 ──SS-2022──▶ B ──▶ C，需要先部署好 C）\n"
+        echo "  1. SS-2022 → AnyTLS          对接「C 出口 1 / 2」"
+        echo "  2. SS-2022 → VLESS Reality   对接「C 出口 4」"
+        echo ""
+        echo "  C 用 SS-2022 出口时，把 C 端输出的 sing-box 出站片段手动加入 B 的配置，见 README。"
+        echo ""
+        echo "  0. 返回"
+        ask "选择 [0-2]: "
+        case "$REPLY" in
+            1) then_pause logic_B ;;
+            2) then_pause run_script autodeploy-reality.sh bash relay ;;
+            ""|0) return 0 ;;
+            *) print_error "无效选项：$REPLY"; sleep 1 ;;
+        esac
+    done
 }
 
-menu_ss2022_exit() {
-    run_submenu "C 出口：SS-2022（shadowsocks-rust）" ss2022-exit.sh \
-        "install|安装 / 重装（保留端口、加密方式和密钥）" \
-        "info|连接信息 / URI / sing-box 出站片段" \
-        "update|升级 ssserver 到最新正式版" \
-        "version|当前 ssserver 版本" \
-        "status|服务状态" \
-        "log|服务日志" \
-        "uninstall|卸载"
+manage_anytls() {
+    local quic next
+    while true; do
+        show_banner
+        quic=$(quic_state)
+        [[ "$quic" == "拒绝" ]] && next="放行" || next="拒绝"
+        echo -e "${WHITE} 管理：AnyTLS 出口 · anytls-go${NC}  $(run_state anytls-server)\n"
+        echo "  1. 连接信息 / URI"
+        echo "  2. 查看 padding scheme 与下次轮换时间"
+        echo "  3. 立即轮换一次 padding（不断连）"
+        echo "  4. 出站 QUIC：当前${quic}，切换为${next}（会重启服务，现有连接断开一次）"
+        echo "  5. 服务状态"
+        echo "  6. 服务与轮换日志"
+        echo "  7. 重装 / 更新（保留端口、密码和当前 scheme）"
+        echo "  8. 卸载"
+        echo ""
+        echo "  0. 返回"
+        ask "选择 [0-8]: "
+        case "$REPLY" in
+            1) then_pause run_script anytls-exit.sh bash info ;;
+            2) then_pause run_script anytls-exit.sh bash padding ;;
+            3) then_pause run_script anytls-exit.sh bash rotate ;;
+            4) then_pause run_script anytls-exit.sh bash quic toggle ;;
+            5) then_pause run_script anytls-exit.sh bash status ;;
+            6) then_pause run_script anytls-exit.sh bash log ;;
+            7) then_pause run_script anytls-exit.sh bash install ;;
+            8) run_script anytls-exit.sh bash uninstall; pause; anytls_installed || return 0 ;;
+            ""|0) return 0 ;;
+            *) print_error "无效选项：$REPLY"; sleep 1 ;;
+        esac
+    done
+}
+
+manage_ss2022() {
+    while true; do
+        show_banner
+        echo -e "${WHITE} 管理：SS-2022 出口 · shadowsocks-rust${NC}  $(run_state ss2022-exit)\n"
+        echo "  1. 连接信息 / URI / sing-box 出站片段"
+        echo "  2. 升级 ssserver 到最新正式版"
+        echo "  3. 当前 ssserver 版本"
+        echo "  4. 服务状态"
+        echo "  5. 服务日志"
+        echo "  6. 重装（保留端口、加密方式和密钥）"
+        echo "  7. 卸载"
+        echo ""
+        echo "  0. 返回"
+        ask "选择 [0-7]: "
+        case "$REPLY" in
+            1) then_pause run_script ss2022-exit.sh bash info ;;
+            2) then_pause run_script ss2022-exit.sh bash update ;;
+            3) then_pause run_script ss2022-exit.sh bash version ;;
+            4) then_pause run_script ss2022-exit.sh bash status ;;
+            5) then_pause run_script ss2022-exit.sh bash log ;;
+            6) then_pause run_script ss2022-exit.sh bash install ;;
+            7) run_script ss2022-exit.sh bash uninstall; pause; ss2022_installed || return 0 ;;
+            ""|0) return 0 ;;
+            *) print_error "无效选项：$REPLY"; sleep 1 ;;
+        esac
+    done
+}
+
+list_singbox_routes() {
+    if ! command -v jq &> /dev/null || [[ ! -s "$SB_CONFIG" ]]; then
+        print_warn "没有找到 sing-box 配置（$SB_CONFIG）"
+        return 0
+    fi
+    echo -e "${WHITE}入站${NC}"
+    jq -r '.inbounds[]? | select(.tag != null) | "  \(.tag)\t\(.type)\t端口 \(.listen_port)"' "$SB_CONFIG"
+    echo -e "${WHITE}B 端线路（入站 → 出站）${NC}"
+    jq -r '.route.rules[]? | select(.inbound != null) | "  \(.inbound) → \(.outbound)"' "$SB_CONFIG"
+}
+
+manage_singbox() {
+    while true; do
+        show_banner
+        echo -e "${WHITE} 管理：sing-box${NC}  $(run_state sing-box)\n"
+        echo "  1. 列出入站和线路"
+        echo "  2. 服务状态"
+        echo "  3. 最近日志"
+        echo "  4. 重启 sing-box（现有连接会断开）"
+        echo ""
+        echo "  添加线路请回到上一级，选「部署 C 出口」或「部署 B 中转」。"
+        echo ""
+        echo "  0. 返回"
+        ask "选择 [0-4]: "
+        case "$REPLY" in
+            1) then_pause list_singbox_routes ;;
+            2) then_pause systemctl status sing-box --no-pager ;;
+            3) then_pause journalctl -u sing-box -n 50 --no-pager ;;
+            4) then_pause systemctl restart sing-box ;;
+            ""|0) return 0 ;;
+            *) print_error "无效选项：$REPLY"; sleep 1 ;;
+        esac
+    done
+}
+
+menu_manage() {
+    local -a keys=() labels=()
+    local i
+    while true; do
+        keys=(); labels=()
+        if anytls_installed; then keys+=(anytls); labels+=("AnyTLS 出口 · anytls-go     $(run_state anytls-server)"); fi
+        if ss2022_installed; then keys+=(ss2022); labels+=("SS-2022 出口 · ssserver     $(run_state ss2022-exit)"); fi
+        if singbox_installed; then keys+=(singbox); labels+=("sing-box                    $(run_state sing-box)"); fi
+
+        show_banner
+        echo -e "${WHITE} 管理已安装的服务${NC}\n"
+        if (( ${#keys[@]} == 0 )); then
+            echo "  本机还没有安装任何服务。"
+            pause
+            return 0
+        fi
+        for i in "${!keys[@]}"; do
+            echo -e "  $((i + 1)). ${labels[$i]}"
+        done
+        echo ""
+        echo "  0. 返回"
+        ask "选择 [0-${#keys[@]}]: "
+        if [[ -z "$REPLY" || "$REPLY" == "0" ]]; then
+            return 0
+        fi
+        if ! [[ "$REPLY" =~ ^[0-9]+$ ]] || (( 10#$REPLY > ${#keys[@]} )); then
+            print_error "无效选项：$REPLY"; sleep 1; continue
+        fi
+        case "${keys[$((10#$REPLY - 1))]}" in
+            anytls)  manage_anytls ;;
+            ss2022)  manage_ss2022 ;;
+            singbox) manage_singbox ;;
+        esac
+    done
+}
+
+main_menu() {
+    while true; do
+        show_banner
+        show_status
+        echo "  1. 部署 C 出口       AnyTLS（anytls-go / sing-box）、SS-2022、VLESS Reality"
+        echo "  2. 部署 B 中转       SS-2022 入站，转发到 C"
+        echo "  3. 管理已安装的服务  连接信息、padding 轮换、QUIC 开关、日志、升级、卸载"
+        echo ""
+        echo "  0. 退出"
+        ask "选择 [0-3]: "
+        case "$REPLY" in
+            1) menu_exit ;;
+            2) menu_relay ;;
+            3) menu_manage ;;
+            ""|0) exit 0 ;;
+            *) print_error "无效选项：$REPLY"; sleep 1 ;;
+        esac
+    done
 }
 
 show_usage() {
@@ -762,14 +1019,15 @@ show_usage() {
 用法: bash autodeploy.sh [命令] [参数...]
 
 不带命令时显示交互菜单。命令：
+  status                   显示本机已安装的服务
   relay  | b               B 中转：添加 SS-2022 → AnyTLS 线路（sing-box）
   exit   | c               C 出口：添加 AnyTLS 入站（sing-box）
-  anytls-exit [子命令]     C 出口：anytls-go + padding 轮换，子命令同 anytls-exit.sh
-                           (install|info|status|log|padding|rotate|uninstall)
-  ss2022 [子命令]          C 出口：SS-2022 / shadowsocks-rust，子命令同 ss2022-exit.sh
-                           (install|info|status|log|update|version|uninstall)
-  reality                  B / C：VLESS + Reality + Vision（autodeploy-reality.sh）
-  alpine                   C 出口：Alpine Linux ARM64 / OpenRC（autodeploy-alpine.sh）
+  anytls-exit [子命令]     C 出口：anytls-go + padding 轮换，systemd / OpenRC（含 Alpine）
+                           子命令：install|info|status|log|padding|rotate|quic [on|off|toggle]|uninstall
+  ss2022 [子命令]          C 出口：SS-2022 / shadowsocks-rust
+                           子命令：install|info|status|log|update|version|uninstall
+  reality [relay|exit]     B / C：VLESS + Reality + Vision（不带参数时进入它自己的菜单）
+  alpine                   同 anytls-exit，先在 Alpine 上装好 bash 和 curl
   help                     显示本帮助
 
 环境变量：
@@ -777,30 +1035,6 @@ show_usage() {
   AUTODEPLOY_OFFLINE=1               不下载，直接用本脚本旁边的子脚本
   其他变量（PORT、ROTATE_INTERVAL、REJECT_QUIC 等）会原样传给子脚本
 EOF
-}
-
-main_menu() {
-    show_banner
-    echo -e "${WHITE} sing-box：SS-2022 → AnyTLS（本脚本内置）${NC}"
-    echo "  1. B 中转 (Relay)  - 添加一条到 C 的线路"
-    echo "  2. C 出口 (Exit)   - 添加 AnyTLS 入站"
-    echo -e "${WHITE} 其他出口 / 变体（自动下载对应脚本）${NC}"
-    echo "  3. C 出口：anytls-go，padding 按间隔轮换     [anytls-exit.sh]"
-    echo "  4. C 出口：SS-2022，shadowsocks-rust         [ss2022-exit.sh]"
-    echo "  5. B / C：VLESS + Reality + Vision           [autodeploy-reality.sh]"
-    echo "  6. C 出口：Alpine Linux ARM64 / OpenRC       [autodeploy-alpine.sh]"
-    echo "  0. 退出"
-    read -p "Choice [0-6]: " choice
-    case "$choice" in
-        1) logic_B ;;
-        2) logic_C ;;
-        3) menu_anytls_exit ;;
-        4) menu_ss2022_exit ;;
-        5) run_script autodeploy-reality.sh bash ;;
-        6) run_script autodeploy-alpine.sh sh ;;
-        ""|0) exit 0 ;;
-        *) print_error "无效选项：$choice"; exit 1 ;;
-    esac
 }
 
 case "${1:-}" in
@@ -815,11 +1049,12 @@ cmd="${1:-}"
 [[ $# -gt 0 ]] && shift
 case "$cmd" in
     "")             main_menu ;;
+    status)         show_status ;;
     relay|b|B)      show_banner; logic_B ;;
     exit|c|C)       show_banner; logic_C ;;
-    anytls-exit)    run_script anytls-exit.sh bash "$@" ;;
-    ss2022|ss2022-exit) run_script ss2022-exit.sh bash "$@" ;;
-    reality)        run_script autodeploy-reality.sh bash "$@" ;;
-    alpine)         run_script autodeploy-alpine.sh sh "$@" ;;
+    anytls-exit)    exec_script anytls-exit.sh bash "$@" ;;
+    ss2022|ss2022-exit) exec_script ss2022-exit.sh bash "$@" ;;
+    reality)        exec_script autodeploy-reality.sh bash "$@" ;;
+    alpine)         exec_script autodeploy-alpine.sh sh "$@" ;;
     *)              print_error "未知命令：$cmd"; show_usage >&2; exit 1 ;;
 esac

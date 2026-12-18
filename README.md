@@ -18,33 +18,41 @@ bash autodeploy.sh
 
 ### 菜单
 
+主菜单先列出本机已经装了什么、是否在运行，再按「部署 C 出口 / 部署 B 中转 / 管理」分成三项：
+
 ```
- sing-box：SS-2022 → AnyTLS（本脚本内置）
-  1. B 中转 (Relay)  - 添加一条到 C 的线路
-  2. C 出口 (Exit)   - 添加 AnyTLS 入站
- 其他出口 / 变体（自动下载对应脚本）
-  3. C 出口：anytls-go，padding 按间隔轮换     [anytls-exit.sh]
-  4. C 出口：SS-2022，shadowsocks-rust         [ss2022-exit.sh]
-  5. B / C：VLESS + Reality + Vision           [autodeploy-reality.sh]
-  6. C 出口：Alpine Linux ARM64 / OpenRC       [autodeploy-alpine.sh]
+ 本机已安装
+  AnyTLS 出口 · anytls-go    运行中  端口 8443  每 30 分钟轮换  QUIC 拒绝
+
+  1. 部署 C 出口       AnyTLS（anytls-go / sing-box）、SS-2022、VLESS Reality
+  2. 部署 B 中转       SS-2022 入站，转发到 C
+  3. 管理已安装的服务  连接信息、padding 轮换、QUIC 开关、日志、升级、卸载
   0. 退出
 ```
 
-选 3 或 4 会进入二级菜单，包含安装 / 重装、连接信息、状态、日志、卸载等，与对应脚本的管理命令一一对应（anytls-exit 还有 padding 查看和立即轮换，ss2022-exit 还有升级和查看版本）。
+- **1. 部署 C 出口**：所有出口类型都在这里选。
+  1. AnyTLS · anytls-go：推荐，padding 按间隔轮换、可拒绝 QUIC，支持 systemd 和 OpenRC（含 Alpine），amd64 / arm64
+  2. AnyTLS · sing-box：同一台机器可以添加多个入站
+  3. SS-2022 · shadowsocks-rust：不依赖 sing-box，B 端需要手动加出站片段
+  4. VLESS Reality · sing-box：B 端要选「部署 B 中转 → 2」
+- **2. 部署 B 中转**：`SS-2022 → AnyTLS`（对接 C 出口 1、2）或 `SS-2022 → VLESS Reality`（对接 C 出口 4）。
+- **3. 管理已安装的服务**：只列出本机检测到的服务。anytls-go 出口可以查看连接信息、查看或立即轮换 padding、**一键开关出站 QUIC**、看状态和日志、重装、卸载；SS-2022 出口可以升级 ssserver、查看版本；sing-box 可以查看已添加的线路、状态、日志、重启。
+
+每个操作做完都会停下来等你按回车，再回到原来的菜单，不会直接退出。
 
 ### 命令行用法
 
 不想走菜单时，可以直接带命令运行，适合写进文档或自动化：
 
 ```bash
-bash autodeploy.sh relay              # 同菜单 1（也可写 b）
-bash autodeploy.sh exit               # 同菜单 2（也可写 c）
-bash autodeploy.sh anytls-exit        # 安装 anytls-go 出口；后面可接 info / status / log / padding / rotate / uninstall
-bash autodeploy.sh anytls-exit rotate
-bash autodeploy.sh ss2022             # 安装 SS-2022 出口；后面可接 info / status / log / update / version / uninstall
+bash autodeploy.sh status             # 本机已安装的服务
+bash autodeploy.sh exit               # C 出口：sing-box AnyTLS 入站（也可写 c）
+bash autodeploy.sh relay              # B 中转：SS-2022 → AnyTLS（也可写 b）
+bash autodeploy.sh anytls-exit        # C 出口：anytls-go；后面可接 info / status / log / padding / rotate / quic / uninstall
+bash autodeploy.sh anytls-exit quic off
+bash autodeploy.sh ss2022             # C 出口：SS-2022；后面可接 info / status / log / update / version / uninstall
 bash autodeploy.sh ss2022 update
-bash autodeploy.sh reality            # Reality 变体（进入它自己的 B / C 菜单）
-bash autodeploy.sh alpine             # Alpine ARM64 出口
+bash autodeploy.sh reality exit       # Reality 变体的 C 出口；reality relay 是 B 中转，不带参数进入它自己的菜单
 bash autodeploy.sh help
 ```
 
@@ -65,26 +73,41 @@ PORT=8388 bash autodeploy.sh ss2022
 
 ## 脚本一览
 
-每个脚本仍然可以单独下载、单独运行，用法和以前一样；`autodeploy.sh` 只是把它们放进同一个菜单。
+每个脚本仍然可以单独下载、单独运行；`autodeploy.sh` 只是把它们放进同一个菜单。
 
-| 脚本 | 菜单 | 部署位置 | 内核 | 说明 |
-| --- | --- | --- | --- | --- |
-| `autodeploy.sh` | 1、2 | B 和 C | sing-box | 统一入口；内置 B 端 SS-2022 入站 + AnyTLS 出站、C 端 AnyTLS 入站 |
-| `anytls-exit.sh` | 3 | 仅 C | anytls-go | C 端的另一种选择，**支持 padding scheme 按间隔轮换且不断连**（systemd，amd64 / arm64） |
-| `ss2022-exit.sh` | 4 | 仅 C | shadowsocks-rust | C 端改用 SS-2022 出口，**不依赖 sing-box**，自动安装 shadowsocks-rust 最新正式版（systemd，amd64 / arm64） |
-| `autodeploy-reality.sh` | 5 | B 和 C | sing-box | 变体：B → C 之间改用 VLESS + Reality + Vision |
-| `autodeploy-alpine.sh` | 6 | 仅 C | anytls-go | Alpine Linux（OpenRC）ARM64 出口，不含 padding 轮换 |
-| `anytls-padding.sh` | - | 仅 C | - | padding scheme 生成 / 校验 / 轮换工具，由 `anytls-exit.sh` 安装到 `/usr/local/bin/anytls-padding` |
+| 脚本 | 部署位置 | 内核 | 说明 |
+| --- | --- | --- | --- |
+| `autodeploy.sh` | B 和 C | sing-box | 统一入口；内置 B 端 SS-2022 入站 + AnyTLS 出站、C 端 AnyTLS 入站 |
+| `anytls-exit.sh` | 仅 C | anytls-go | **padding scheme 按间隔轮换且不断连**、出站 QUIC 开关；systemd 和 OpenRC（含 Alpine），amd64 / arm64 |
+| `ss2022-exit.sh` | 仅 C | shadowsocks-rust | C 端改用 SS-2022 出口，**不依赖 sing-box**，自动安装 shadowsocks-rust 最新正式版（systemd，amd64 / arm64） |
+| `autodeploy-reality.sh` | B 和 C | sing-box | 变体：B → C 之间改用 VLESS + Reality + Vision；可带 `relay` / `exit` 直接进入 |
+| `autodeploy-alpine.sh` | 仅 C | anytls-go | Alpine 上的快捷入口：用 `sh` 运行，先装好 bash、curl，再运行 `anytls-exit.sh` |
+| `anytls-padding.sh` | 仅 C | - | padding scheme 生成 / 校验 / 轮换工具，由 `anytls-exit.sh` 安装到 `/usr/local/bin/anytls-padding` |
 
-B 端始终使用菜单 1；C 端可以在菜单 2（sing-box）和菜单 3（anytls-go，可轮换 padding）之间任选其一，两者都与 B 端兼容。
+C 端的 anytls-go 和 sing-box 两种 AnyTLS 出口都与 B 端「SS-2022 → AnyTLS」兼容，任选其一。
 
-> Alpine 默认没有 bash。在 Alpine 上要么先 `apk add bash curl` 再用 `autodeploy.sh`，要么像以前一样直接运行 `sh autodeploy-alpine.sh`。
+### Alpine Linux（OpenRC）
+
+`anytls-exit.sh` 现在同时支持 OpenRC，Alpine 上的功能和 Debian / Ubuntu 一样，**包括 padding 按间隔轮换和 QUIC 开关**。Alpine 默认没有 bash，最省事的是：
+
+```sh
+wget https://raw.githubusercontent.com/Cyli00/autodeploy/refs/heads/main/autodeploy-alpine.sh
+sh autodeploy-alpine.sh            # 后面的参数原样传给 anytls-exit.sh，例如 sh autodeploy-alpine.sh quic off
+```
+
+也可以先 `apk add bash curl`，再用 `bash autodeploy.sh` 走菜单。
+
+- 建议 Alpine 3.17 及以上：受限模式（nobody + 只保留 `CAP_NET_BIND_SERVICE`）依赖较新的 OpenRC；BusyBox 自带的 `flock` 不支持超时，脚本会自动 `apk add flock`。
+- 服务用 `supervise-daemon` 托管，崩溃后自动拉起；补丁版支持 `rc-service anytls-server reload`，热加载 scheme 不断连。
+- 轮换由常驻的 `anytls-padding-rotate` 服务负责：每分钟检查一次，`padding.txt` 的修改时间距今超过间隔就轮换一次。
+- **从旧版 `autodeploy-alpine.sh` 迁移**：直接运行新的 `sh autodeploy-alpine.sh`，一路回车。会沿用旧配置 `/opt/anytls/config` 里的端口和密码，停用并删除旧的 `anytls` 服务（`/opt/anytls` 保留），换成新的 `anytls-server` 服务。
+- 这部分没有在真实的 Alpine 机器上跑过，部署后请用 `bash anytls-exit.sh status` 和 `log` 确认。
 
 ### 建议流程
 
-1. **在服务器 C** 运行 `bash autodeploy.sh`，选择 `2`（sing-box）或 `3`（anytls-go，支持 padding 轮换），按提示设置端口
+1. **在服务器 C** 运行 `bash autodeploy.sh`，选 `1. 部署 C 出口`，再选一种出口，按提示设置端口
 2. 复制显示的 IP、Port、Password（以及 AnyTLS URI）
-3. **在服务器 B** 运行 `bash autodeploy.sh`，选择 `1`
+3. **在服务器 B** 运行 `bash autodeploy.sh`，选 `2. 部署 B 中转`，再选与 C 对应的类型
 4. 粘贴 C 的信息，设置本地端口和节点名称（C 使用 anytls-go 时，SNI 留空即可）
 5. 获得 SS URI 链接，分享给用户直接导入客户端
 
@@ -129,7 +152,7 @@ curl -O https://raw.githubusercontent.com/Cyli00/autodeploy/refs/heads/main/ss20
 bash ss2022-exit.sh            # 安装 / 重装（保留端口、加密方式和密钥）
 ```
 
-也可以用统一入口：`bash autodeploy.sh` 选 `4`，或 `bash autodeploy.sh ss2022 [子命令]`，子命令与下面的管理命令相同。
+也可以用统一入口：`bash autodeploy.sh` 选「部署 C 出口 → 3」，或 `bash autodeploy.sh ss2022 [子命令]`，子命令与下面的管理命令相同。
 
 - **版本**：每次安装都通过 GitHub 查询 shadowsocks-rust 最新正式版（API 限流时改从 `releases/latest` 的跳转地址解析，都失败时回退到脚本内置版本）。下载的是静态链接的 musl 构建，不受系统 glibc 版本影响，并用 release 自带的 `.sha256` 校验。指定版本：`SS_VERSION=v1.24.0 bash ss2022-exit.sh`。
 - **加密方式**：`2022-blake3-aes-128-gcm`（默认，与 B 端一致）、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`。密钥按加密方式随机生成（16 / 32 字节 base64）；手动输入时会校验 base64 格式和解码后的长度。
@@ -172,7 +195,7 @@ curl -O https://raw.githubusercontent.com/Cyli00/autodeploy/refs/heads/main/anyt
 bash anytls-exit.sh            # 安装 / 重装（保留端口、密码和当前 scheme）
 ```
 
-也可以用统一入口：`bash autodeploy.sh` 选 `3`，或 `bash autodeploy.sh anytls-exit [子命令]`，子命令与下面的管理命令相同。
+也可以用统一入口：`bash autodeploy.sh` 选「部署 C 出口 → 1」，或 `bash autodeploy.sh anytls-exit [子命令]`，子命令与下面的管理命令相同。
 
 ### 工作原理
 
@@ -190,6 +213,7 @@ bash anytls-exit.sh            # 安装 / 重装（保留端口、密码和当�
 bash anytls-exit.sh padding    # 查看当前 scheme、md5、是否支持热加载、下次轮换时间
 bash anytls-exit.sh rotate     # 立即轮换一次
 bash anytls-exit.sh log        # 服务与轮换日志
+bash anytls-exit.sh quic off   # 放行出站 QUIC（quic on 拒绝，quic toggle 切换，quic status 查看）
 bash anytls-exit.sh info       # 连接信息 / URI
 bash anytls-exit.sh status
 bash anytls-exit.sh uninstall
@@ -265,13 +289,19 @@ AnyTLS 用 TCP 承载 UDP。QUIC 自带重传和拥塞控制，再套进 TCP 里
 这里的 443 是代理出去的目标端口，和 anytls 自己的监听端口无关：anytls 只监听 TCP，监听端口上本来就没有 UDP 可拦。
 
 ```bash
-REJECT_QUIC=0 bash anytls-exit.sh    # 放行
-REJECT_QUIC=1 bash anytls-exit.sh    # 拒绝（默认）
+REJECT_QUIC=1 bash anytls-exit.sh    # 安装时：拒绝（默认）
+REJECT_QUIC=0 bash anytls-exit.sh    # 安装时：放行
+
+bash anytls-exit.sh quic off         # 装好以后：放行
+bash anytls-exit.sh quic on          # 装好以后：拒绝
+bash anytls-exit.sh quic             # 查看当前状态
 ```
 
+菜单里在「管理已安装的服务 → AnyTLS 出口」中，一项就能切换，选项上会显示当前是拒绝还是放行。切换会重启服务，现有连接断开一次。
+
 - 需要使用只走 UDP 443 的应用时（例如监听在 443 端口的 WireGuard 或 Hysteria 2），请放行。
-- 设置保存在 `/etc/anytls/config.env` 的 `REJECT_QUIC` 中，重装时沿用。也可以直接改这个值，再执行 `systemctl restart anytls-server`。
-- 上游原版不支持，QUIC 会照常转发；安装结束时会提示。
+- 设置保存在 `/etc/anytls/config.env` 的 `REJECT_QUIC` 中，重装时沿用。
+- 上游原版不支持，QUIC 会照常转发；安装结束和切换时都会提示。
 
 ### 服务器上的文件
 
@@ -281,13 +311,15 @@ REJECT_QUIC=1 bash anytls-exit.sh    # 拒绝（默认）
 | `/etc/anytls/padding.txt` | 当前生效的 scheme，权限 644 以便 nobody 读取（`padding.prev.txt` 为上一份） |
 | `/etc/anytls/padding-pool/` | pool 模式的固定 scheme |
 | `/usr/local/bin/anytls-padding` | 生成 / 校验 / 轮换工具 |
-| `anytls-padding-rotate.timer` / `.service` | 按间隔轮换 |
+| `anytls-padding-rotate.timer` / `.service` | 按间隔轮换（systemd） |
+| `/etc/init.d/anytls-server`、`/etc/init.d/anytls-padding-rotate` | 服务与按间隔轮换（OpenRC） |
+| `/var/log/anytls-server.log`、`/var/log/anytls-padding-rotate.log` | 日志（OpenRC；systemd 用 journal） |
 
 ### 注意事项
 
 - 补丁版二进制由 [`.github/workflows/build-anytls-reload.yml`](.github/workflows/build-anytls-reload.yml) 构建：上游源码按 commit SHA 锁定，两个架构都检查热加载标记，只有 main 分支会发布到本仓库 Release `anytls-go-v0.0.13-reload`。安装时会校验 sha256。下载失败（且本机没有已装的补丁版）或指定了 `ANYTLS_VERSION` 时，会退回上游原版，此时不自动轮换；手动轮换改为 restart，**现有连接会断开**。`bash anytls-exit.sh padding` 会显示当前是哪种。
 - 补丁版的自签证书是 ECDSA P-256（[`patches/anytls-go-ecdsa-cert.patch`](patches/anytls-go-ecdsa-cert.patch)），上游原版是 RSA-2048。换证书只降低每次握手的 CPU 开销，对小机器或大量新建连接才有意义，不影响传输速度。
-- 上游原版收到 SIGHUP 会直接退出，systemd 也不会自动拉起，所以只有补丁版的服务才配置了 `ExecReload`。
+- 上游原版收到 SIGHUP 会直接退出，systemd 也不会自动拉起，所以只有补丁版的服务才配置了 `ExecReload`（OpenRC 下同理，只有补丁版才有 `reload`）。
 - B 端 sing-box 重启后，第一个会话仍使用默认 scheme，被服务端纠正后才会更新。这是协议本身的设计。
 
 ### 升级 anytls-go 版本

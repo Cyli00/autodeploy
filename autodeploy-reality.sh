@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==========================================
-# ss2anytls-autodeploy - Sing-box VLESS+Reality+Vision 部署脚本
+# autodeploy - Sing-box VLESS+Reality+Vision 部署脚本
 # Exit 端使用 VLESS + Reality + Vision（基于 sing-box），中转端使用 SS-2022 入站
 # ==========================================
 
@@ -440,7 +440,7 @@ logic_C() {
         echo -e "${YELLOW}╠══════════════════════════════════════════════╣${NC}"
         echo -e "${YELLOW}║${NC}  1. 复制上方的 IP/Port/UUID/SNI/公钥/ShortID ${YELLOW}║${NC}"
         echo -e "${YELLOW}║${NC}  2. 登录到服务器 B (中转服务器)             ${YELLOW}║${NC}"
-        echo -e "${YELLOW}║${NC}  3. 运行本脚本并选择 [1] B (Relay)          ${YELLOW}║${NC}"
+        echo -e "${YELLOW}║${NC}  3. 运行 autodeploy.sh：部署 B 中转 → 2     ${YELLOW}║${NC}"
         echo -e "${YELLOW}║${NC}  4. 粘贴上方信息以建立 B → C 隧道           ${YELLOW}║${NC}"
         echo -e "${YELLOW}║${NC}  5. 或直接用 VLESS URI 导入客户端            ${YELLOW}║${NC}"
         echo -e "${YELLOW}║${NC}  6. 可再次运行本脚本添加更多 C 端口         ${YELLOW}║${NC}"
@@ -622,6 +622,13 @@ check_root
 show_banner
 # 放在菜单之前：已部署的机器只要运行一次脚本就会处理，不需要再添加线路
 remove_sample_inbound
-echo -e "Select Mode:\n 1. (Relay) - Add Route\n 2. (Exit) - Setup VLESS+Reality"
-read -p "Choice [1/2]: " choice
-case "$choice" in 1) logic_B ;; 2) logic_C ;; *) exit 1 ;; esac
+# 可以直接带参数指定模式（autodeploy.sh 的菜单就是这样调用的）：relay / b 或 exit / c
+case "${1:-}" in
+    relay|b|B) logic_B ;;
+    exit|c|C)  logic_C ;;
+    *)
+        echo -e "Select Mode:\n 1. (Relay) - Add Route\n 2. (Exit) - Setup VLESS+Reality"
+        read -p "Choice [1/2]: " choice
+        case "$choice" in 1) logic_B ;; 2) logic_C ;; *) exit 1 ;; esac
+        ;;
+esac

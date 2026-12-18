@@ -3,6 +3,7 @@
 # ==========================================
 # anytls-exit - 基于 anytls-go 的出口端一键部署脚本
 # 仅部署服务端 (anytls-server)，不依赖 sing-box
+# 支持 systemd 与 OpenRC（Alpine Linux），amd64 / arm64
 # 附带 padding scheme 按间隔轮换：服务端热加载 (SIGHUP)，客户端经协议自动同步
 # 旧版按每天固定时间点轮换的机器，重新运行本脚本即可自动迁移为按间隔轮换
 # ==========================================
@@ -46,6 +47,16 @@ ROTATE_STAMP="/var/lib/systemd/timers/stamp-${ROTATE_UNIT}.timer"
 ROTATE_INTERVAL="${ROTATE_INTERVAL:-}"
 DEFAULT_ROTATE_INTERVAL="30"
 
+# OpenRC（Alpine）下的服务脚本与日志
+INIT=""          # systemd / openrc
+OPENRC_SERVICE_FILE="/etc/init.d/${SERVICE_NAME}"
+OPENRC_ROTATE_FILE="/etc/init.d/${ROTATE_UNIT}"
+SERVER_LOG="/var/log/${SERVICE_NAME}.log"
+ROTATE_LOG="/var/log/${ROTATE_UNIT}.log"
+# 旧版 autodeploy-alpine.sh 的配置与服务，重装时沿用端口和密码并停用旧服务
+LEGACY_ALPINE_CONF="/opt/anytls/config"
+LEGACY_ALPINE_SERVICE="/etc/init.d/anytls"
+
 TMP_DIR=""
 ARCH=""
 RELEASE_TAG=""
@@ -88,11 +99,42 @@ check_root() {
     fi
 }
 
-check_systemd() {
-    if ! command -v systemctl &>/dev/null || [[ ! -d /run/systemd/system ]]; then
-        print_error "当前系统未使用 systemd，本脚本无法注册服务"
+detect_init() {
+    if command -v systemctl &>/dev/null && [[ -d /run/systemd/system ]]; then
+        INIT="systemd"
+    elif command -v openrc-run &>/dev/null || [[ -x /sbin/openrc-run ]]; then
+        INIT="openrc"
+    else
+        print_error "未检测到 systemd 或 OpenRC，本脚本无法注册服务"
         exit 1
     fi
+}
+
+# 服务操作：systemd 与 OpenRC 共用一套调用。$2 为服务名，默认 anytls-server
+svc() {
+    local action="$1" name="${2:-$SERVICE_NAME}"
+    if [[ "$INIT" == "openrc" ]]; then
+        case "$action" in
+            is-active) rc-service "$name" status >/dev/null 2>&1 ;;
+            enable)    rc-update add "$name" default >/dev/null 2>&1 ;;
+            disable)   rc-update del "$name" default >/dev/null 2>&1 ;;
+            *)         rc-service "$name" "$action" >/dev/null 2>&1 ;;
+        esac
+    else
+        case "$action" in
+            is-active) systemctl is-active --quiet "$name" ;;
+            *)         systemctl "$action" "$name" >/dev/null 2>&1 ;;
+        esac
+    fi
+}
+
+# 密码里的 + / = 在 URI 中需要百分号编码（旧版 Alpine 脚本生成的是 base64 密码）
+uri_escape_password() {
+    local p="$1"
+    p=${p//+/%2B}
+    p=${p//\//%2F}
+    p=${p//=/%3D}
+    printf '%s' "$p"
 }
 
 detect_arch() {
@@ -116,7 +158,14 @@ install_dependencies() {
             dnf install -y -q curl unzip iproute ca-certificates >/dev/null
         elif command -v yum &>/dev/null; then
             yum install -y -q curl unzip iproute ca-certificates >/dev/null
+        elif command -v apk &>/dev/null; then
+            apk add --no-cache curl unzip iproute2 ca-certificates >/dev/null
         fi
+    fi
+    # BusyBox 自带的 flock 不支持 -w，轮换加锁需要 util-linux 版本
+    if [[ "$INIT" == "openrc" ]] && command -v apk &>/dev/null && ! flock -w 1 /dev/null true 2>/dev/null; then
+        apk add --no-cache flock >/dev/null 2>&1 || apk add --no-cache util-linux >/dev/null 2>&1 \
+            || print_warn "安装 flock 失败，自动轮换与手动轮换将不加锁"
     fi
     for dep in curl unzip ss; do
         if ! command -v "$dep" &>/dev/null; then
@@ -221,7 +270,7 @@ install_patched_binary() {
         return 1
     fi
 
-    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    svc stop || true
     install -m 755 "$TMP_DIR/$asset" "$BIN_PATH"
     BINARY_KIND="patched"
     print_success "anytls-server (热加载版) 已安装到 $BIN_PATH"
@@ -268,7 +317,7 @@ install_binary() {
     fi
 
     # 升级时需先停止服务，否则覆盖运行中的二进制会报 Text file busy
-    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    svc stop || true
     install -m 755 "$server_bin" "$BIN_PATH"
     BINARY_KIND="upstream"
     print_success "anytls-server 已安装到 $BIN_PATH"
@@ -278,6 +327,12 @@ prompt_config() {
     local old_port old_pass
     old_port=$(read_conf LISTEN_PORT)
     old_pass=$(read_conf PASSWORD)
+    # 旧版 autodeploy-alpine.sh 部署过的机器：沿用它的端口和密码，B 端不用改
+    if [[ ! -f "$CONF_FILE" && -f "$LEGACY_ALPINE_CONF" ]]; then
+        old_port=$(grep -m1 '^LISTEN_PORT=' "$LEGACY_ALPINE_CONF" | cut -d= -f2- | tr -d "'\"")
+        old_pass=$(grep -m1 '^PASSWORD=' "$LEGACY_ALPINE_CONF" | cut -d= -f2- | tr -d "'\"")
+        print_info "检测到旧版 Alpine 脚本的配置，沿用其端口和密码"
+    fi
 
     LISTEN_PORT="${PORT:-}"
     PASSWORD="${PASSWORD:-}"
@@ -308,15 +363,15 @@ prompt_config() {
         while true; do
             read -rp "   连接密码 [默认 ${def_pass}]: " PASSWORD
             PASSWORD="${PASSWORD:-$def_pass}"
-            # 限制为 URL 非保留字符，保证 systemd 环境文件与 URI 中都无需转义
-            if [[ ! "$PASSWORD" =~ ^[A-Za-z0-9._~-]{8,}$ ]]; then
-                print_error "密码需 ≥8 位，且仅含字母、数字或 . _ ~ -"
+            # 不含空格和引号，环境文件里无需转义；+ / = 在 URI 中会百分号编码
+            if [[ ! "$PASSWORD" =~ ^[A-Za-z0-9._~+/=-]{8,}$ ]]; then
+                print_error "密码需 ≥8 位，且仅含字母、数字或 . _ ~ - + / ="
                 continue
             fi
             break
         done
-    elif [[ ! "$PASSWORD" =~ ^[A-Za-z0-9._~-]{8,}$ ]]; then
-        print_error "密码需 ≥8 位，且仅含字母、数字或 . _ ~ -"
+    elif [[ ! "$PASSWORD" =~ ^[A-Za-z0-9._~+/=-]{8,}$ ]]; then
+        print_error "密码需 ≥8 位，且仅含字母、数字或 . _ ~ - + / ="
         exit 1
     fi
 
@@ -413,6 +468,14 @@ EOF
 # 刻意不使用 DynamicUser / ProtectSystem / PrivateTmp 等指令，
 # 它们依赖挂载命名空间，在 LXC/OpenVZ 容器中会以 226/NAMESPACE 失败
 write_service() {
+    if [[ "$INIT" == "openrc" ]]; then
+        write_openrc_service "$1"
+    else
+        write_systemd_service "$1"
+    fi
+}
+
+write_systemd_service() {
     local mode="$1" sec_block="" reload_line=""
     if [[ "$mode" == "restricted" ]]; then
         sec_block=$'User=nobody\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nNoNewPrivileges=yes'
@@ -446,12 +509,68 @@ EOF
     systemctl daemon-reload
 }
 
+# OpenRC 服务：supervise-daemon 负责崩溃后拉起，reload 发 SIGHUP 热加载 scheme。
+# restricted 以 nobody 运行，只保留绑定特权端口的能力（OpenRC 0.45+，即 Alpine 3.17+）；root 为兜底
+write_openrc_service() {
+    local mode="$1" user_block="" log_owner="root" reload_block=""
+    if [[ "$mode" == "restricted" ]]; then
+        user_block=$'command_user="nobody:nobody"\ncapabilities="^cap_net_bind_service"'
+        log_owner="nobody"
+    fi
+    if [[ "$BINARY_KIND" == "patched" ]]; then
+        reload_block=$'extra_started_commands="reload"\n\nreload() {\n    ebegin "Reloading ${RC_SVCNAME}"\n    supervise-daemon "${RC_SVCNAME}" --signal HUP\n    eend $?\n}'
+    fi
+
+    cat > "$OPENRC_SERVICE_FILE" <<EOF
+#!/sbin/openrc-run
+# 由 anytls-exit.sh 生成
+
+name="${SERVICE_NAME}"
+description="AnyTLS Server (anytls-go)"
+supervisor=supervise-daemon
+command="${BIN_PATH}"
+output_log="${SERVER_LOG}"
+error_log="${SERVER_LOG}"
+respawn_delay=3
+respawn_max=0
+${user_block}
+
+depend() {
+    need net
+    after firewall
+}
+
+start_pre() {
+    # config.env 只有 KEY=VALUE，值里没有空格和引号
+    . "${CONF_FILE}"
+    command_args="-l :\${LISTEN_PORT} -p \${PASSWORD} -padding-scheme ${PADDING_FILE}"
+    # 两种方式都给上：supervise-daemon 用 --env 传给服务进程，export 兼容不同版本的 OpenRC
+    export REJECT_QUIC="\${REJECT_QUIC:-1}"
+    supervise_daemon_args="--env REJECT_QUIC=\${REJECT_QUIC}"
+    checkpath --file --mode 0640 --owner ${log_owner} "${SERVER_LOG}"
+}
+${reload_block}
+EOF
+    chmod 755 "$OPENRC_SERVICE_FILE"
+}
+
+# 旧版 autodeploy-alpine.sh 的服务名是 anytls，和这里的 anytls-server 用同一个二进制路径和端口，
+# 安装前先停掉；配置目录 /opt/anytls 保留，确认新服务正常后可手动删除
+stop_legacy_alpine() {
+    [[ "$INIT" == "openrc" && -f "$LEGACY_ALPINE_SERVICE" ]] || return 0
+    print_info "停用旧版 Alpine 脚本的 anytls 服务（改由 ${SERVICE_NAME} 接管）"
+    rc-service anytls stop >/dev/null 2>&1 || true
+    rc-update del anytls default >/dev/null 2>&1 || true
+    rm -f "$LEGACY_ALPINE_SERVICE"
+}
+
 # 安装 padding 工具（内容与仓库中的 anytls-padding.sh 相同）
 install_padding_tool() {
     cat > "$PADDING_TOOL" <<'PADDING_TOOL_EOF'
 #!/usr/bin/env bash
 # anytls-padding - AnyTLS padding scheme 生成 / 校验 / 轮换工具
-# 由 anytls-exit.sh 安装到 /usr/local/bin/anytls-padding，由 systemd timer 按间隔调用
+# 由 anytls-exit.sh 安装到 /usr/local/bin/anytls-padding。
+# systemd 下由 timer 按间隔调用 rotate；OpenRC（Alpine）下由常驻的 anytls-padding-rotate 服务运行 loop
 #
 # 用法:
 #   anytls-padding gen                 输出一份随机 scheme 到 stdout
@@ -459,6 +578,8 @@ install_padding_tool() {
 #   anytls-padding pool [N]            重新生成 N 份(默认 5)固定 scheme 到池中
 #   anytls-padding rotate              按 PADDING_MODE 换一份 scheme 并热加载
 #   anytls-padding show                显示当前 scheme 与 md5
+#   anytls-padding tick                距上次轮换满 ROTATE_INTERVAL 分钟才轮换（OpenRC 用）
+#   anytls-padding loop                每分钟执行一次 tick，不退出（OpenRC 服务用）
 
 set -u
 
@@ -477,6 +598,28 @@ MAX_RECORD=1400
 SETTLE_SECONDS=3
 
 log() { echo "[anytls-padding] $*" >&2; }
+
+# 服务管理：systemd，或 Alpine 等使用 OpenRC 的系统
+init_system() {
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        echo systemd
+    elif command -v rc-service >/dev/null 2>&1; then
+        echo openrc
+    else
+        echo none
+    fi
+}
+
+# svc is-active|reload|restart
+svc() {
+    case "$(init_system):$1" in
+        systemd:is-active) systemctl is-active --quiet "$SERVICE_NAME" ;;
+        systemd:*)         systemctl "$1" "$SERVICE_NAME" ;;
+        openrc:is-active)  rc-service "$SERVICE_NAME" status >/dev/null 2>&1 ;;
+        openrc:*)          rc-service "$SERVICE_NAME" "$1" >/dev/null ;;
+        *)                 return 1 ;;
+    esac
+}
 
 read_conf() {
     [[ -r "$CONF_FILE" ]] || return 0
@@ -698,7 +841,9 @@ binary_supports_reload() {
 wait_server_settled() {
     local pid age try
     for (( try = 0; try < 10; try++ )); do
-        pid=$(systemctl show -p MainPID "$SERVICE_NAME" 2>/dev/null | cut -d= -f2)
+        pid=""
+        # OpenRC 拿不到服务主进程号，直接按固定时间等待
+        [[ "$(init_system)" == systemd ]] && pid=$(systemctl show -p MainPID "$SERVICE_NAME" 2>/dev/null | cut -d= -f2)
         age=""
         if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
             age=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d '[:space:]')
@@ -737,16 +882,16 @@ do_rotate() {
     mv -f "$tmp" "$PADDING_FILE"
     log "新 scheme 已写入 (mode=$mode, md5=$(md5_of "$PADDING_FILE"))"
 
-    if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+    if ! svc is-active; then
         log "$SERVICE_NAME 未运行，下次启动时生效"
         return 0
     fi
     if binary_supports_reload; then
         wait_server_settled
-        systemctl reload "$SERVICE_NAME" && log "已热加载，现有连接不受影响"
+        svc reload && log "已热加载，现有连接不受影响"
     else
         log "警告：当前 anytls-server 不支持热加载，改为 restart（现有连接会断开）"
-        systemctl restart "$SERVICE_NAME"
+        svc restart
     fi
 }
 
@@ -766,6 +911,29 @@ do_show() {
     echo
 }
 
+# OpenRC 没有 systemd timer：常驻的轮换服务每分钟调用一次，距上次轮换（padding.txt 的修改时间）
+# 满 ROTATE_INTERVAL 分钟才轮换。上游原版不支持热加载，每次轮换都会断连，所以不自动轮换
+do_tick() {
+    local interval last now
+    binary_supports_reload || return 0
+    [[ -f "$PADDING_FILE" ]] || return 0
+    interval=$(read_conf ROTATE_INTERVAL | tr -d '"')
+    [[ "$interval" =~ ^[1-9][0-9]{0,3}$ ]] || interval=30
+    last=$(stat -c %Y "$PADDING_FILE" 2>/dev/null) || return 0
+    now=$(date +%s)
+    (( now - last >= interval * 60 )) || return 0
+    acquire_lock || return 1
+    do_rotate
+}
+
+do_loop() {
+    while :; do
+        sleep 60
+        # 子 shell 里执行：锁随子 shell 退出释放，不会一直占着、挡住手动 rotate
+        ( do_tick ) || true
+    done
+}
+
 case "${1:-}" in
     gen)      gen_scheme ;;
     validate) [[ -n "${2:-}" ]] || { log "用法：anytls-padding validate <file>"; exit 1; }
@@ -773,7 +941,9 @@ case "${1:-}" in
     pool)     acquire_lock || exit 1; regen_pool "${2:-5}" ;;
     rotate)   acquire_lock || exit 1; do_rotate ;;
     show)     do_show ;;
-    *)        echo "用法: anytls-padding {gen|validate <file>|pool [N]|rotate|show}"; exit 1 ;;
+    tick)     do_tick ;;
+    loop)     do_loop ;;
+    *)        echo "用法: anytls-padding {gen|validate <file>|pool [N]|rotate|show|tick|loop}"; exit 1 ;;
 esac
 PADDING_TOOL_EOF
     chmod 755 "$PADDING_TOOL"
@@ -798,13 +968,56 @@ init_padding() {
         return 0
     fi
     # 服务此时未运行，rotate 只会写入文件
-    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    svc stop || true
     "$PADDING_TOOL" rotate || { print_error "生成初始 padding scheme 失败"; exit 1; }
+}
+
+write_rotate_timer() {
+    if [[ "$INIT" == "openrc" ]]; then
+        write_openrc_rotate
+    else
+        write_systemd_rotate_timer
+    fi
+}
+
+# OpenRC 没有 timer：常驻服务每分钟检查一次，距上次轮换满间隔才轮换（anytls-padding loop）
+write_openrc_rotate() {
+    cat > "$OPENRC_ROTATE_FILE" <<EOF
+#!/sbin/openrc-run
+# 由 anytls-exit.sh 生成：每 ${ROTATE_INTERVAL} 分钟轮换一次 padding scheme（间隔读取自 ${CONF_FILE}）
+
+name="${ROTATE_UNIT}"
+description="Rotate AnyTLS padding scheme"
+supervisor=supervise-daemon
+command="${PADDING_TOOL}"
+command_args="loop"
+output_log="${ROTATE_LOG}"
+error_log="${ROTATE_LOG}"
+respawn_delay=10
+
+depend() {
+    after ${SERVICE_NAME}
+}
+EOF
+    chmod 755 "$OPENRC_ROTATE_FILE"
+
+    if ! auto_rotate; then
+        svc stop "$ROTATE_UNIT" || true
+        svc disable "$ROTATE_UNIT" || true
+        print_warn "上游原版不支持热加载，已停用自动轮换（手动轮换：bash $0 rotate，会断开现有连接）"
+        return 0
+    fi
+    svc enable "$ROTATE_UNIT" || true
+    if svc restart "$ROTATE_UNIT"; then
+        print_success "padding 轮换服务已启用 (每 ${ROTATE_INTERVAL} 分钟)"
+    else
+        print_warn "padding 轮换服务启动失败，请检查：rc-service ${ROTATE_UNIT} status"
+    fi
 }
 
 # 轮换 timer 一律按间隔触发。旧版写的是 OnCalendar + Persistent=true，这里整体覆盖：
 # daemon-reload 后 restart 即按新时间表计时，旧的 Persistent 时间戳一并删除
-write_rotate_timer() {
+write_systemd_rotate_timer() {
     local legacy=0
     grep -q '^OnCalendar=' "$ROTATE_TIMER_FILE" 2>/dev/null && legacy=1
 
@@ -860,6 +1073,18 @@ show_padding() {
         return 0
     fi
     print_info "anytls-server 支持热加载：轮换不会中断现有连接"
+    if [[ "$INIT" == "openrc" ]]; then
+        local interval last
+        interval=$(read_conf ROTATE_INTERVAL)
+        interval="${interval:-$DEFAULT_ROTATE_INTERVAL}"
+        if svc is-active "$ROTATE_UNIT"; then
+            last=$(stat -c %Y "$PADDING_FILE" 2>/dev/null || echo 0)
+            print_info "每 ${interval} 分钟轮换一次，下次约在 $(date -d "@$(( last + interval * 60 ))" '+%F %T' 2>/dev/null || echo "上次轮换后 ${interval} 分钟")"
+        else
+            print_warn "轮换服务 ${ROTATE_UNIT} 未运行，请检查：rc-service ${ROTATE_UNIT} status"
+        fi
+        return 0
+    fi
     if systemctl is-active --quiet "${ROTATE_UNIT}.timer"; then
         systemctl list-timers --all "${ROTATE_UNIT}.timer" --no-pager 2>/dev/null | head -n 2
     else
@@ -880,24 +1105,24 @@ open_firewall() {
 }
 
 service_ok() {
-    systemctl is-active --quiet "$SERVICE_NAME" && port_in_use "$LISTEN_PORT"
+    svc is-active && port_in_use "$LISTEN_PORT"
 }
 
 start_service() {
-    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
-    systemctl restart "$SERVICE_NAME" 2>/dev/null
+    svc enable || true
+    svc restart
     sleep 2
 
     if ! service_ok; then
         print_warn "受限模式启动失败（常见于容器类 VPS），改用 root 模式重试..."
         write_service root
-        systemctl restart "$SERVICE_NAME" 2>/dev/null
+        svc restart
         sleep 2
     fi
 
     if ! service_ok; then
         print_error "服务启动失败，最近日志如下："
-        journalctl -u "$SERVICE_NAME" -n 20 --no-pager >&2
+        show_logs -n 20 >&2
         exit 1
     fi
 }
@@ -912,7 +1137,7 @@ show_info() {
     port=$(read_conf LISTEN_PORT)
     pass=$(read_conf PASSWORD)
     host=$(prompt_public_host)
-    uri="anytls://${pass}@${host}:${port}?insecure=1#${NODE_NAME}"
+    uri="anytls://$(uri_escape_password "$pass")@${host}:${port}?insecure=1#${NODE_NAME}"
 
     print_card "Exit Server 信息 (复制到中转 B 端)" \
         "IP       : $host" \
@@ -943,7 +1168,7 @@ EOF
 do_install() {
     show_banner
     check_root
-    check_systemd
+    detect_init
     detect_arch
     install_dependencies
 
@@ -951,6 +1176,7 @@ do_install() {
     # 放在前面的话，重跑时输入有误退出或停在提示处，出口都会一直断着
     echo -e "\n${YELLOW}? 服务端配置${NC}"
     prompt_config
+    stop_legacy_alpine
     install_binary
     write_config
     install_padding_tool
@@ -967,13 +1193,13 @@ do_install() {
     fi
     if [[ "$REJECT_QUIC" == "1" ]]; then
         if grep -qa 'REJECT_QUIC' "$BIN_PATH" 2>/dev/null; then
-            print_info "已拒绝经本节点出站、目标端口为 UDP 443 的流量 (QUIC)，浏览器会改用 TCP；需要放行时运行：REJECT_QUIC=0 bash $0"
+            print_info "已拒绝经本节点出站、目标端口为 UDP 443 的流量 (QUIC)，浏览器会改用 TCP；需要放行时运行：bash $0 quic off"
         else
             print_warn "当前 anytls-server 不支持拒绝出站 UDP 443，QUIC 会照常转发"
         fi
     fi
     print_warn "云厂商的安全组/防火墙也需放行 TCP ${LISTEN_PORT}（anytls 只用 TCP，无需放行 UDP）"
-    print_warn "管理命令：bash $0 {info|status|log|padding|rotate|uninstall}"
+    print_warn "管理命令：bash $0 {info|status|log|padding|rotate|quic|uninstall}"
 }
 
 do_uninstall() {
@@ -982,6 +1208,17 @@ do_uninstall() {
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         print_info "已取消"
         exit 0
+    fi
+    detect_init
+    if [[ "$INIT" == "openrc" ]]; then
+        for unit in "$ROTATE_UNIT" "$SERVICE_NAME"; do
+            svc stop "$unit" || true
+            svc disable "$unit" || true
+        done
+        rm -f "$OPENRC_SERVICE_FILE" "$OPENRC_ROTATE_FILE" "$BIN_PATH" "$PADDING_TOOL" "$SERVER_LOG" "$ROTATE_LOG"
+        rm -rf "$CONF_DIR"
+        print_success "已卸载"
+        return 0
     fi
     systemctl disable --now "${ROTATE_UNIT}.timer" >/dev/null 2>&1
     systemctl stop "${ROTATE_UNIT}.service" >/dev/null 2>&1 || true
@@ -994,15 +1231,85 @@ do_uninstall() {
     print_success "已卸载"
 }
 
+# 服务与轮换日志。systemd 走 journalctl（参数原样传入），OpenRC 读日志文件
+show_logs() {
+    if [[ "$INIT" == "openrc" ]]; then
+        local n=50
+        [[ "${1:-}" == "-n" && "${2:-}" =~ ^[0-9]+$ ]] && n="$2"
+        tail -n "$n" "$SERVER_LOG" "$ROTATE_LOG" 2>/dev/null
+        return 0
+    fi
+    journalctl -u "$SERVICE_NAME" -u "$ROTATE_UNIT" --no-pager "${@:--n50}"
+}
+
+show_status() {
+    if [[ "$INIT" == "openrc" ]]; then
+        rc-service "$SERVICE_NAME" status
+        rc-service "$ROTATE_UNIT" status 2>/dev/null || true
+        return 0
+    fi
+    systemctl status "$SERVICE_NAME" --no-pager
+}
+
+quic_state_text() {
+    [[ "$1" == "1" ]] && echo "拒绝（浏览器会改用 TCP）" || echo "放行"
+}
+
+# 拒绝 / 放行经本节点出站的 UDP 443（QUIC）。改的是 config.env，重启服务后生效
+do_quic() {
+    check_root
+    detect_init
+    if [[ ! -f "$CONF_FILE" ]]; then
+        print_error "未找到配置，请先执行安装"
+        exit 1
+    fi
+    local cur want
+    cur=$(read_conf REJECT_QUIC)
+    cur="${cur:-1}"
+    case "${1:-status}" in
+        on|1|reject)  want=1 ;;
+        off|0|allow)  want=0 ;;
+        toggle)       [[ "$cur" == "1" ]] && want=0 || want=1 ;;
+        status)
+            echo "出站 QUIC（目标 UDP 443）：$(quic_state_text "$cur")"
+            grep -qa 'REJECT_QUIC' "$BIN_PATH" 2>/dev/null \
+                || print_warn "当前 anytls-server 不支持这个开关（上游原版），QUIC 会照常转发"
+            return 0
+            ;;
+        *) echo "用法: bash $0 quic {on|off|toggle|status}"; exit 1 ;;
+    esac
+
+    if [[ "$want" == "$cur" ]]; then
+        print_info "出站 QUIC 已经是：$(quic_state_text "$cur")"
+        return 0
+    fi
+    if grep -q '^REJECT_QUIC=' "$CONF_FILE"; then
+        sed -i "s/^REJECT_QUIC=.*/REJECT_QUIC=${want}/" "$CONF_FILE"
+    else
+        echo "REJECT_QUIC=${want}" >> "$CONF_FILE"
+    fi
+    grep -qa 'REJECT_QUIC' "$BIN_PATH" 2>/dev/null \
+        || print_warn "当前 anytls-server 不支持这个开关（上游原版），设置已保存，装回补丁版后生效"
+    print_info "重启 ${SERVICE_NAME} 使设置生效，现有连接会断开一次..."
+    if svc restart && sleep 2 && svc is-active; then
+        print_success "出站 QUIC 现在：$(quic_state_text "$want")"
+    else
+        print_error "服务重启失败，最近日志如下："
+        show_logs -n 20 >&2
+        exit 1
+    fi
+}
+
 case "${1:-install}" in
     install)   do_install ;;
     info)      check_root; show_info ;;
-    status)    systemctl status "$SERVICE_NAME" --no-pager ;;
-    log)       shift; journalctl -u "$SERVICE_NAME" -u "$ROTATE_UNIT" --no-pager "${@:--n50}" ;;
-    padding)   check_root; show_padding ;;
+    status)    detect_init; show_status ;;
+    log)       shift; detect_init; show_logs "$@" ;;
+    padding)   check_root; detect_init; show_padding ;;
+    quic)      shift; do_quic "$@" ;;
     rotate)    check_root
                [[ -x "$PADDING_TOOL" ]] || { print_error "未安装 padding 工具，请先执行安装"; exit 1; }
                "$PADDING_TOOL" rotate ;;
     uninstall) do_uninstall ;;
-    *)         echo "用法: bash $0 {install|info|status|log|padding|rotate|uninstall}"; exit 1 ;;
+    *)         echo "用法: bash $0 {install|info|status|log|padding|rotate|quic [on|off]|uninstall}"; exit 1 ;;
 esac
